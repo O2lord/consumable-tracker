@@ -13,6 +13,7 @@ import {
   thClass,
 } from "@/components/ui/styles";
 import { describeRequestQuantity } from "@/lib/pack-size";
+import { ExportDetails } from "@/components/ui/ExportDetails";
 import { LabelButtons } from "../../LabelButtons";
 
 export const metadata = { title: "Delivery received" };
@@ -36,7 +37,7 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
 
 /** One delivery: who brought it, where it went, and every item line with a link to its labels. */
 export default async function DeliveryPage({ params }: { params: Promise<{ code: string }> }) {
-  await requirePermission("stock_in");
+  await requirePermission("view_stock_in");
   const { code } = await params;
   const delivery = await getDeliveryByCode(code);
   if (!delivery) notFound();
@@ -46,8 +47,18 @@ export default async function DeliveryPage({ params }: { params: Promise<{ code:
   );
   const count = delivery.lines.length;
 
+  // What the Export button prints above the table: the code is the title row, the rest is the details card.
+  const exportDetails = [
+    ...(delivery.supplier ? [{ label: "Supplier", value: delivery.supplier }] : []),
+    { label: "Received into", value: delivery.locationName },
+    { label: "Received by", value: delivery.receivedByName },
+    { label: "Received", value: received },
+    ...(delivery.reference ? [{ label: "Invoice or delivery note", value: delivery.reference }] : []),
+  ];
+
   return (
     <div className="flex flex-col gap-5">
+      <ExportDetails title="Delivery" heading={delivery.code} details={exportDetails} />
       <div>
         <Link
           href="/store/stock-in"
@@ -91,6 +102,7 @@ export default async function DeliveryPage({ params }: { params: Promise<{ code:
 
         <div className="flex flex-col items-start gap-3 lg:shrink-0 lg:items-end">
           <LabelButtons delivery={delivery.code} only="batches" label="Print batch labels" stacked />
+          <div data-export-slot className="contents" />
         </div>
       </section>
 

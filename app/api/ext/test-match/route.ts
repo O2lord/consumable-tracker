@@ -15,7 +15,7 @@ export async function GET(request: Request) {
   try {
     const test = await matchPortalTest(name);
     // The bulk items one run of the test uses, so the panel can show them next to the bottle.
-    const standard = test ? await standardItemsForTest(test.code) : { items: [], confirmed: false };
+    const standard = test ? await standardItemsForTest(test.code) : { items: [] };
     return NextResponse.json({
       match: test
         ? {
@@ -25,7 +25,6 @@ export async function GET(request: Request) {
             // Every container the test accepts (required first); empty means any container.
             acceptedContainers: acceptedContainers(test.requiredContainer, test.alternateContainers),
             standardItems: standard.items,
-            standardItemsConfirmed: standard.confirmed,
           }
         : null,
     });

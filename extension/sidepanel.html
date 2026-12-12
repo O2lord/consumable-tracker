@@ -3,20 +3,30 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Consumables Tracker</title>
+    <title>UATH Consumables Tracker</title>
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
     <!-- Sign in -->
     <section id="view-login" hidden>
-      <h1>Consumables Tracker</h1>
+      <img
+        src="icons/badge-256.png"
+        alt="UATH Consumables Tracker"
+        width="160"
+        height="160"
+        class="logo"
+      />
+      <h1>UATH Consumables Tracker</h1>
       <p class="muted">Sign in with your staff ID.</p>
       <label>Staff ID <input id="login-staff" autocomplete="username" spellcheck="false" /></label>
-      <label>Password <input id="login-password" type="password" autocomplete="current-password" /></label>
+      <label
+        >Password <input id="login-password" type="password" autocomplete="current-password"
+      /></label>
       <button id="login-btn" class="primary">Sign in</button>
       <div id="login-msg" class="banner" hidden></div>
       <p class="muted small">
-        Server: <span id="login-base"></span> · <button id="login-settings" class="link">Change</button>
+        Server: <span id="login-base"></span> ·
+        <button id="login-settings" class="link">Change</button>
       </p>
     </section>
 
@@ -27,7 +37,9 @@
         Tracker address
         <input id="settings-base" placeholder="https://localhost:3000" spellcheck="false" />
       </label>
-      <p class="muted small">The address of the Consumables Tracker, for example https://tracker.hospital.ng</p>
+      <p class="muted small">
+        The address of the Consumables Tracker, for example https://tracker.hospital.ng
+      </p>
       <div class="row">
         <button id="settings-save" class="primary">Save and test</button>
         <button id="settings-back">Back</button>
@@ -64,7 +76,9 @@
       <div id="portal-block">
         <div class="row between">
           <span class="muted small">Investigation on this page</span>
-          <button id="refresh-page" class="link" title="Check the portal page again">Read page</button>
+          <button id="refresh-page" class="link" title="Check the portal page again">
+            Read page
+          </button>
         </div>
         <div id="portal" class="card"></div>
       </div>
@@ -101,11 +115,27 @@
 
         <label>
           Scan the bottle
-          <input id="issue-scan" class="scan" autocomplete="off" spellcheck="false" placeholder="Scan or type the serial, then Enter" />
+          <input
+            id="issue-scan"
+            class="scan"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Scan or type the serial, then Enter"
+          />
         </label>
 
-        <button id="stock-btn" type="button" class="primary" title="Takes a bottle from stock at your location and opens its label">Issue from stock and open label</button>
-        <p class="muted small">No bottle to scan? This picks the in-date bottle that expires first, issues it and opens its label.</p>
+        <button
+          id="stock-btn"
+          type="button"
+          class="primary"
+          title="Takes a bottle from stock at your location and opens its label"
+        >
+          Issue from stock and open label
+        </button>
+        <p class="muted small">
+          No bottle to scan? This picks the in-date bottle that expires first, issues it and opens
+          its label.
+        </p>
 
         <div id="issue-msg" class="banner" hidden></div>
         <button id="print-btn" hidden>Open issue label</button>
@@ -115,7 +145,13 @@
       <div id="pane-return" hidden>
         <label>
           Scan the returned bottle
-          <input id="return-scan" class="scan" autocomplete="off" spellcheck="false" placeholder="Scan or type the serial, then Enter" />
+          <input
+            id="return-scan"
+            class="scan"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Scan or type the serial, then Enter"
+          />
         </label>
 
         <div id="unit-card" class="card" hidden></div>
@@ -132,9 +168,7 @@
               Reason
               <select id="void-reason"></select>
             </label>
-            <label>
-              Note (optional) <input id="return-note" maxlength="500" />
-            </label>
+            <label> Note (optional) <input id="return-note" maxlength="500" /> </label>
             <button id="out-confirm" class="danger">Confirm unusable</button>
           </div>
         </div>
@@ -146,9 +180,22 @@
       <div id="pane-lookup" hidden>
         <label>
           Scan any bottle to see everything about it
-          <input id="lookup-scan" class="scan" autocomplete="off" spellcheck="false" placeholder="Scan or type the serial, then Enter" />
+          <input
+            id="lookup-scan"
+            class="scan"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Scan or type the serial, then Enter"
+          />
         </label>
-        <button id="lookup-refresh" class="link" hidden title="Read the portal page again, update the tracker, and look this bottle up again">Refresh</button>
+        <button
+          id="lookup-refresh"
+          class="link"
+          hidden
+          title="Read the portal page again, update the tracker, and look this bottle up again"
+        >
+          Refresh
+        </button>
         <div id="lookup-msg" class="banner" hidden></div>
         <div id="lookup-card" class="card" hidden></div>
         <div id="lookup-tests" hidden></div>
@@ -165,7 +212,13 @@
     </div>
 
     <!-- The result of an issue or return, shown over the panel so it is seen without scrolling -->
-    <div id="result-overlay" class="busy-overlay result-overlay" role="alert" aria-live="assertive" hidden>
+    <div
+      id="result-overlay"
+      class="busy-overlay result-overlay"
+      role="alert"
+      aria-live="assertive"
+      hidden
+    >
       <div id="result-box" class="busy-box result-box">
         <div id="result-icon" class="result-icon" aria-hidden="true"></div>
         <div id="result-text" class="busy-text result-text"></div>

@@ -3,24 +3,38 @@
 import { revalidatePath } from "next/cache";
 import { requirePermission } from "@/server/auth/session";
 import { createUser, resetUserPassword, setUserActive, updateUser } from "@/server/services/users.service";
+import { appBaseUrl } from "@/server/mail/app-url";
 import { toFormError } from "@/server/actions/form-result";
 import { formDataToObject, issuesToMessage } from "@/lib/form";
-import { passwordResetSchema, setActiveSchema, userCreateSchema, userUpdateSchema } from "@/types/admin";
+import { adminResetPasswordSchema, setActiveSchema, userCreateSchema, userUpdateSchema } from "@/types/admin";
+import { generateTemporaryPassword } from "@/server/auth/temp-password";
 import type { FormState } from "@/components/forms/form-state";
 
 const PATH = "/admin/users";
 
-export async function createUserAction(_prev: FormState, formData: FormData): Promise<FormState> {
+/** What creating an account returns. `credentials` is only set when the email could not be sent, so the admin can pass the password on. */
+export interface CreateUserState extends FormState {
+  credentials?: { staffId: string; password: string; email: string };
+}
+
+export async function createUserAction(_prev: FormState, formData: FormData): Promise<CreateUserState> {
   await requirePermission("manage_users");
   const parsed = userCreateSchema.safeParse(formDataToObject(formData));
   if (!parsed.success) return { error: issuesToMessage(parsed.error) };
   try {
-    await createUser(parsed.data);
+    const base = await appBaseUrl();
+    const created = await createUser(parsed.data, { loginUrl: base ? `${base}/login` : null });
+    revalidatePath(PATH);
+    if (created.emailed) {
+      return { message: `Account ${parsed.data.staffId} created. The login details were emailed to ${parsed.data.email}.` };
+    }
+    return {
+      message: `Account ${parsed.data.staffId} created, but the email could not be sent. Give them the password shown on screen.`,
+      credentials: { staffId: parsed.data.staffId, password: created.temporaryPassword, email: parsed.data.email },
+    };
   } catch (err) {
     return toFormError(err);
   }
-  revalidatePath(PATH);
-  return { message: `Account ${parsed.data.staffId} created. Give them the password in person.` };
 }
 
 export async function updateUserAction(_prev: FormState, formData: FormData): Promise<FormState> {
@@ -49,14 +63,23 @@ export async function setUserActiveAction(_prev: FormState, formData: FormData):
   return { message: "Saved." };
 }
 
-export async function resetPasswordAction(_prev: FormState, formData: FormData): Promise<FormState> {
+/** Length of a password an admin resets to: 8 letters and digits, easy to read out or type. */
+const RESET_PASSWORD_LENGTH = 8;
+
+export interface ResetPasswordState extends FormState {
+  /** The new password, returned once so the admin can pass it on. */
+  password?: string;
+}
+
+export async function resetPasswordAction(_prev: FormState, formData: FormData): Promise<ResetPasswordState> {
   await requirePermission("manage_users");
-  const parsed = passwordResetSchema.safeParse(formDataToObject(formData));
+  const parsed = adminResetPasswordSchema.safeParse(formDataToObject(formData));
   if (!parsed.success) return { error: issuesToMessage(parsed.error) };
   try {
-    await resetUserPassword(parsed.data.id, parsed.data.password);
+    const password = generateTemporaryPassword(RESET_PASSWORD_LENGTH);
+    await resetUserPassword(parsed.data.id, password);
+    return { message: "Password reset.", password };
   } catch (err) {
     return toFormError(err);
   }
-  return { message: "Password changed." };
 }

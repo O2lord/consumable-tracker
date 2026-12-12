@@ -7,7 +7,16 @@ import { Select } from "@/components/ui/Dropdown";
 import { Field } from "@/components/ui/Field";
 import { inputClass, linkButtonClass } from "@/components/ui/styles";
 import { UnitSwitch } from "@/components/ui/UnitSwitch";
-import { isPackUnit, planReceipt, receiveChoices, type ReceiveEntry, type ReceiptPlan } from "@/lib/pack-size";
+import {
+  countsInParts,
+  isPackUnit,
+  planReceipt,
+  receiveChoices,
+  splitReceiptQuantity,
+  type ReceiveEntry,
+  type ReceiptPlan,
+} from "@/lib/pack-size";
+import { acceptsDecimals, formatQuantity } from "@/lib/units";
 import { MAX_SERIAL_BATCH } from "@/types/stock-in";
 import { stockInManyAction } from "./actions";
 
@@ -20,7 +29,6 @@ export interface ItemTypeOption {
   unit: string;
   /** Pieces in one pack, for converting between packs and pieces. */
   packSize: number;
-  packSizeConfirmed: boolean;
   /** Packs (bags, rolls, bottles) in one carton as delivered. Null when no carton size is set. */
   packsPerCarton: number | null;
   /** Tests one container covers, for a reagent counted in tests. Each container is received whole and gets its own label. */
@@ -58,6 +66,14 @@ function describePlan(item: ItemTypeOption, plan: ReceiptPlan, entry: ReceiveEnt
   }
   const serial = item.trackingMode === "SERIAL";
   const perPack = item.packSize >= 1 ? item.packSize : 1;
+  // An item counted in litres, mL or kg is received in containers that each hold a set amount, and only the batch and carton get labels.
+  if (!serial && acceptsDecimals(item.unit)) {
+    const parts: string[] = [];
+    if (plan.cartons > 0) parts.push(plural(plan.cartons, "carton", "cartons"));
+    if (entry !== "pieces") parts.push(plural(plan.quantity / perPack, "container", "containers"));
+    parts.push(`${formatQuantity(plan.quantity)} ${item.unit}`);
+    return `${parts.join(" = ")}. ${plural(1 + plan.cartons, "label", "labels")} will be made`;
+  }
   // Pieces: bottles for a serial item, otherwise the stock unit counted out (a pack item holds packSize pieces a pack).
   const pieces = serial ? plan.quantity : plan.quantity * (isPackUnit(item.unit) ? perPack : 1);
   const packsTotal = perPack > 1 && pieces % perPack === 0 ? pieces / perPack : plan.packs > 0 ? plan.packs : null;
@@ -123,10 +139,16 @@ function StockInLine({
   const choices = selected ? choicesOf(selected) : null;
   const isRoll = !!selected && /^rolls?$/i.test(selected.unit.trim());
   const isContainer = !!selected && selected.testsPerUnit !== null;
-  const packWord = isContainer ? "containers" : isRoll ? "rolls" : "packs";
+  const measured = !!selected && !isSerial && !isContainer && acceptsDecimals(selected.unit);
+  const packWord = isContainer || measured ? "containers" : isRoll ? "rolls" : "packs";
   const qty = Number(quantity);
+  // An item counted in litres, mL or kg can be received in parts (2.5 litres); everything else is whole numbers.
+  const inParts =
+    !!selected &&
+    !isSerial &&
+    countsInParts({ unit: selected.unit, packSize: selected.packSize, packsPerCarton: selected.packsPerCarton, testsPerUnit: selected.testsPerUnit }, entry);
   const plan: ReceiptPlan | { error: string } | null =
-    selected && Number.isInteger(qty) && qty > 0
+    selected && Number.isFinite(qty) && qty > 0
       ? planReceipt({
           unit: selected.unit,
           packSize: selected.packSize,
@@ -137,21 +159,26 @@ function StockInLine({
           serial: isSerial,
         })
       : null;
-  // One line makes at most this many bottle or pack labels, so a big delivery has to be split over two lines.
+  // One batch makes at most this many bottle or pack labels, so a bigger line is received as several batches. It is
+  // only refused when one unit of it (a single carton) is already over the limit, because that cannot be divided.
+  const labelsMade = plan && !("error" in plan) ? Math.max(plan.items, plan.packs) : 0;
+  const parts = plan && !("error" in plan) ? splitReceiptQuantity(plan, qty, MAX_SERIAL_BATCH) : [];
   const tooMany =
-    plan && !("error" in plan) && (plan.items > MAX_SERIAL_BATCH || plan.packs > MAX_SERIAL_BATCH)
-      ? `That comes to ${n(Math.max(plan.items, plan.packs))} labels, and at most ${n(MAX_SERIAL_BATCH)} can be made at a time. Receive it as two or more lines.`
+    labelsMade > MAX_SERIAL_BATCH && parts.length <= 1
+      ? `That comes to ${n(labelsMade)} labels, and at most ${n(MAX_SERIAL_BATCH)} can be made at a time. Receive it as two or more lines.`
       : null;
-  const unitLabel = !selected ? "" : entry === "carton" ? "cartons" : entry === "pack" ? packWord : isSerial ? "bottles" : "pieces";
+  const unitLabel = !selected ? "" : entry === "carton" ? "cartons" : entry === "pack" ? packWord : isSerial ? "bottles" : inParts ? selected.unit : "pieces";
+  const splitNote =
+    parts.length > 1
+      ? `That comes to ${n(labelsMade)} labels, more than one batch holds (${n(MAX_SERIAL_BATCH)}), so it will be received as ${parts.length} batches: ${parts.map(n).join(" + ")} ${unitLabel.toLowerCase()}.`
+      : null;
 
-  let hint: string;
-  if (isSerial) hint = `One barcode label is made for each bottle (up to ${n(MAX_SERIAL_BATCH)} at a time), and one for each carton and pack.`;
-  else if (isContainer) hint = "One label is made for the whole batch, plus one for each carton and one for each container, so a container can be scanned when it is opened.";
-  else hint = "One label is made for the whole batch, plus one for each carton and pack.";
+  // What the quantity comes to, for example "1 carton = 10 packs = 1,000 bottles. 1,012 labels will be made". Shown in the (i) beside the quantity label.
+  const planTip = plan && !("error" in plan) && selected && !tooMany ? describePlan(selected, plan, entry) : undefined;
 
   const handleDone = () => {
     // An empty quantity is fine here: the row stays marked "Quantity needed" and is checked when the delivery is received.
-    if (quantity && (!Number.isInteger(qty) || qty < 1)) return setError("Enter a whole-number quantity.");
+    if (quantity && (!Number.isFinite(qty) || qty <= 0)) return setError("Enter a quantity above zero.");
     if (plan && "error" in plan) return setError(plan.error);
     if (tooMany) return setError(tooMany);
     setError(null);
@@ -210,13 +237,13 @@ function StockInLine({
               options={availableItemTypes.map((i) => ({ value: i.id, label: i.name }))}
             />
           </Field>
-          <Field label={unitLabel ? `Quantity (${unitLabel.toLowerCase()})` : "Quantity"}>
+          <Field label={unitLabel ? `Quantity (${unitLabel.toLowerCase()})` : "Quantity"} tip={planTip}>
             <div className="flex items-center gap-2">
               <input
                 name="quantity"
                 type="number"
-                min={1}
-                step={1}
+                min={inParts ? 0.000001 : 1}
+                step={inParts ? "any" : 1}
                 required
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
@@ -225,7 +252,7 @@ function StockInLine({
                   if (!editing) onEdit();
                 }}
                 className={`${inputClass} min-w-0 flex-1`}
-                inputMode="numeric"
+                inputMode={inParts ? "decimal" : "numeric"}
                 aria-label={selected ? `Quantity of ${selected.name} in ${unitLabel}` : "Quantity"}
               />
               <input type="hidden" name="entryUnit" value={entry} />
@@ -241,13 +268,13 @@ function StockInLine({
                     { value: "carton", label: "Cartons", disabled: !choices.carton, title: "No carton size is set for this item" },
                     {
                       value: "pack",
-                      label: isContainer ? "Containers" : isRoll ? "Rolls" : "Packs",
+                      label: isContainer || measured ? "Containers" : isRoll ? "Rolls" : "Packs",
                       disabled: !choices.pack,
-                      title: "No pack size is set for this item",
+                      title: measured ? "No amount per container is set for this item" : "No pack size is set for this item",
                     },
                     {
                       value: "pieces",
-                      label: isSerial ? "Bottles" : "Pieces",
+                      label: isSerial ? "Bottles" : measured && selected ? selected.unit : "Pieces",
                       disabled: isRoll || isContainer,
                       title: isContainer ? "A reagent is counted in whole containers" : "Rolls are counted whole",
                     },
@@ -257,18 +284,13 @@ function StockInLine({
             </div>
           </Field>
         </div>
-        <p className="-mt-1 text-xs text-zinc-500">{hint}</p>
-
         {plan && "error" in plan ? (
           <p className="text-xs text-warn">{plan.error}</p>
-        ) : plan && selected ? (
-          <p className={`text-xs ${tooMany ? "font-semibold text-warn" : "text-zinc-500"}`}>
-            {tooMany ?? describePlan(selected, plan, entry)}
-            {selected.packSizeConfirmed || entry === "pieces" ? null : (
-              <span className="ml-1 rounded-full bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">unconfirmed</span>
-            )}
-          </p>
-        ) : selected && choices && !choices.carton && !choices.pack ? (
+        ) : tooMany ? (
+          <p className="text-xs font-semibold text-warn">{tooMany}</p>
+        ) : splitNote ? (
+          <p className="text-xs text-zinc-500">{splitNote}</p>
+        ) : !plan && selected && choices && !choices.carton && !choices.pack ? (
           <p className="text-xs text-zinc-500">No carton or pack size is set for this item, so it can only be received in pieces.</p>
         ) : null}
 
@@ -420,10 +442,10 @@ function StockInFields({ itemTypes, stores, defaultStoreId }: FormProps) {
             options={stores.map((s) => ({ value: s.id, label: s.name }))}
           />
         </Field>
-        <Field label="Supplier (optional)" hint="Applies to every item in this delivery.">
+        <Field label="Supplier (optional)" tip="Applies to every item in this delivery.">
           <input name="supplier" className={inputClass} />
         </Field>
-        <Field label="Invoice or delivery note no. (optional)" hint="The supplier's number for this delivery.">
+        <Field label="Invoice or delivery note no. (optional)" tip="The supplier's number for this delivery.">
           <input name="reference" maxLength={100} className={inputClass} />
         </Field>
       </div>
@@ -472,7 +494,8 @@ function StockInFields({ itemTypes, stores, defaultStoreId }: FormProps) {
 /** A button at the top right opens the delivery form in a pop-up; saving takes you to the new batch's labels. */
 export function StockInForm({ header, ...fields }: FormProps & { header: ReactNode }) {
   return (
-    <FormDialog buttonLabel="Receive stock" title="Receive a delivery" header={header}>
+    // The page's Export button sits in the same row as Receive stock (see PageExport).
+    <FormDialog buttonLabel="Receive stock" title="Receive a delivery" header={header} actions={<div data-export-slot className="contents" />} wide>
       <StockInFields {...fields} />
     </FormDialog>
   );

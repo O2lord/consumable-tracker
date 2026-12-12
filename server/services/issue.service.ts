@@ -45,6 +45,7 @@ import type { Actor, IssueRule, PatientType, PaymentCheck, ReferenceType } from 
 import { referenceProvider } from "../integrations/reference";
 import { acceptedContainers } from "../../lib/containers";
 import { isPackUnit, planPieceDispatch } from "../../lib/pack-size";
+import { acceptsDecimals, formatQuantity, quantityProblem, roundQuantity } from "../../lib/units";
 import {
   isValidMrn,
   needsPatient,
@@ -53,6 +54,7 @@ import {
 } from "../../lib/reference-formats";
 import { parsePackCode, parseSerial } from "../../lib/serial";
 import { pageInfo, type Paged } from "../../lib/pagination";
+import { recordIssue } from "./register.service";
 import {
   consumptionIssueSchema,
   issueUnitSchema,
@@ -295,6 +297,23 @@ export async function issueUnit(rawInput: IssueUnitInput, actor: Actor, conn: Db
       throw err;
     }
 
+    // The issue register (docs/registers.md): a snapshot of the patient, written in this same transaction so the row
+    // exists if and only if the ISSUED event does. Only when the caller supplied the patient's details.
+    if (input.registerPatient) {
+      await recordIssue(tx, {
+        unitId: unit.id,
+        serial,
+        issueEventId: eventId,
+        references: evaluated.map((e) => ({ ref: e.ref, testCode: e.testCode })),
+        patientContext: checked.patientType ?? null,
+        patient: input.registerPatient,
+        hospitalNo: checked.mrn ?? null,
+        issuedBy: actor.userId,
+        locationId: workLocationId,
+        at: now,
+      });
+    }
+
     return {
       serial,
       itemName: unit.itemName,
@@ -333,20 +352,21 @@ export async function allocateFromBatches(tx: Tx, itemTypeId: string, itemName: 
     .where(and(eq(batches.itemTypeId, itemTypeId), or(isNull(batches.expiryDate), gte(batches.expiryDate, today()))))
     .orderBy(asc(batches.expiryDate), asc(batches.createdAt), asc(batches.id));
 
-  let remaining = quantity;
+  let remaining = roundQuantity(quantity);
   const taken: { batchId: string; code: string; quantity: number }[] = [];
   for (const candidate of candidates) {
-    if (remaining === 0) break;
+    if (remaining <= 0) break;
     await tx.select({ id: batches.id }).from(batches).where(eq(batches.id, candidate.id)).for("update");
-    const onHand = await quantityOnHand(tx, candidate.id, locationId);
+    const onHand = roundQuantity(await quantityOnHand(tx, candidate.id, locationId));
     if (onHand <= 0) continue;
     const take = Math.min(onHand, remaining);
     taken.push({ batchId: candidate.id, code: candidate.code, quantity: take });
-    remaining -= take;
+    // Rounded each step so part litres never leave float dust (0.3 - 0.1 - 0.2 is 0, not 2.7e-17) that would read as a shortfall.
+    remaining = roundQuantity(remaining - take);
   }
   if (remaining > 0) {
     throw new ValidationError(
-      `Only ${quantity - remaining} of ${itemName} in stock here (expired batches are left out), but ${quantity} are needed`,
+      `Only ${formatQuantity(roundQuantity(quantity - remaining))} of ${itemName} in stock here (expired batches are left out), but ${formatQuantity(quantity)} are needed`,
     );
   }
   return taken;
@@ -677,14 +697,20 @@ export async function issueForTest(
       itemRows.filter((r) => isPackUnit(r.unitOfMeasure) && r.packSize > 1).map((r) => [r.id, r.packSize]),
     );
 
-    // Was the confirmed list changed from the standard? Compared on the server, never taken from the screen.
+    // Whole numbers, except for an item counted in a measured unit (litre, mL, kg), which can be issued in parts.
+    // Loose pieces of a pack item are always whole.
+    for (const line of input.items) {
+      const row = itemRows.find((r) => r.id === line.itemTypeId);
+      const problem = quantityProblem(roundQuantity(line.quantity), !pieceItems.has(line.itemTypeId) && acceptsDecimals(row?.unitOfMeasure));
+      if (problem) throw new ValidationError(`${row?.name ?? "Item"}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+    }
     const standard = await tx
       .select({ itemTypeId: testStandardItems.itemTypeId, quantity: testStandardItems.quantity })
       .from(testStandardItems)
       .where(eq(testStandardItems.testId, test.id));
-    const expected = new Map(standard.map((s) => [s.itemTypeId, s.quantity * input.testCount]));
+    const expected = new Map(standard.map((s) => [s.itemTypeId, roundQuantity(s.quantity * input.testCount)]));
     const edited =
-      expected.size !== input.items.length || input.items.some((i) => expected.get(i.itemTypeId) !== i.quantity);
+      expected.size !== input.items.length || input.items.some((i) => expected.get(i.itemTypeId) !== roundQuantity(i.quantity));
 
     const policies = await tx.select().from(issuePolicies);
     const [evaluated] = evaluate(policies, checked.refs, checked.patientType);

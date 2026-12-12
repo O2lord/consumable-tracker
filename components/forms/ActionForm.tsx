@@ -29,10 +29,16 @@ interface Props {
   compact?: boolean;
   /** Ask "Are you sure?" before submitting. */
   confirm?: string;
+  /** The confirmation pop-up's button text. Defaults to the submit label. */
+  confirmLabel?: string;
+  /** The confirmation pop-up's heading. Defaults to "Please confirm". */
+  confirmTitle?: string;
   /** Replace the submit button's classes. */
   buttonClassName?: string;
   /** A destructive action (deactivate, remove, void): the button and its confirmation button are red. */
   danger?: boolean;
+  /** Shows this icon on the submit button instead of the label. The label stays as its tooltip and accessible name. */
+  submitIcon?: ReactNode;
   /** Grey out the submit button, for example while there is nothing to submit yet. */
   disabled?: boolean;
   /**
@@ -49,6 +55,8 @@ interface Props {
   submitSlot?: boolean;
   /** A loading screen over the page while the action runs, with this text beside the spinner. */
   busyText?: ReactNode;
+  /** Show a failure as a toast instead of a line inside the form (for forms in a tight bar). */
+  errorToast?: boolean;
 }
 
 /**
@@ -64,16 +72,30 @@ export function ActionForm({
   className,
   compact = false,
   confirm,
+  confirmLabel,
+  confirmTitle,
   buttonClassName,
   danger = false,
+  submitIcon,
   disabled = false,
   topBar,
   topBarClassName,
   extraActions,
   submitSlot = false,
   busyText,
+  errorToast = false,
 }: Props) {
-  const [state, formAction, pending] = useActionState(action, {} as FormState);
+  // A server action that throws (the server is down, the connection dropped, an unhandled crash) would otherwise unmount
+  // the whole page through the error boundary and lose what was typed. Catch it and show it on the form instead.
+  const safeAction = async (prev: FormState, formData: FormData): Promise<FormState> => {
+    try {
+      return await action(prev, formData);
+    } catch (err) {
+      console.error(err);
+      return { error: "Could not reach the server, so nothing was saved. Check the connection and try again." };
+    }
+  };
+  const [state, formAction, pending] = useActionState(safeAction, {} as FormState);
   const formRef = useRef<HTMLFormElement>(null);
   const dialog = useFormDialog();
   const toast = useToast();
@@ -92,9 +114,15 @@ export function ActionForm({
     }
   }, [state, dialog, toast]);
 
+  useEffect(() => {
+    if (errorToast && state.error) toast?.error(state.error);
+  }, [state, errorToast, toast]);
+
   const submitButton = (
     <button
       type="submit"
+      title={submitIcon ? submitLabel : undefined}
+      aria-label={submitIcon ? submitLabel : undefined}
       disabled={pending || disabled}
       className={
         buttonClassName ??
@@ -107,12 +135,12 @@ export function ActionForm({
             : buttonClass)
       }
     >
-      {pending ? "Saving..." : submitLabel}
+      {submitIcon ? submitIcon : pending ? "Saving..." : submitLabel}
     </button>
   );
   const feedback = (
     <>
-      {state.error ? (
+      {state.error && !(errorToast && toast) ? (
         <p role="alert" className="text-sm text-red-600">
           {state.error}
         </p>
@@ -130,6 +158,10 @@ export function ActionForm({
       <form
         ref={formRef}
         className={className ?? "flex flex-col gap-3"}
+        // While the action runs nothing in the form can be clicked, typed in or tabbed to, so an entry cannot be changed
+        // or sent twice halfway through saving.
+        inert={pending}
+        aria-busy={pending}
         onSubmit={(event) => {
           event.preventDefault();
           const data = new FormData(event.currentTarget);
@@ -182,7 +214,7 @@ export function ActionForm({
 
       {awaiting && confirm
         ? createPortal(
-            <Modal title="Please confirm" narrow closeButton={false} onClose={() => setAwaiting(null)}>
+            <Modal title={confirmTitle ?? "Please confirm"} narrow closeButton={false} onClose={() => setAwaiting(null)}>
               <p className="text-sm leading-relaxed">{confirm}</p>
               <div className="mt-5 flex justify-end gap-2">
                 <button type="button" onClick={() => setAwaiting(null)} className={`${ghostButtonClass} py-2`}>
@@ -197,7 +229,7 @@ export function ActionForm({
                     startTransition(() => formAction(data));
                   }}
                 >
-                  {submitLabel}
+                  {confirmLabel ?? submitLabel}
                 </button>
               </div>
             </Modal>,

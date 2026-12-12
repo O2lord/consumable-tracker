@@ -1,10 +1,10 @@
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { COUNT_REASON_LABEL } from "@/server/domain/stock-count-rules";
 import { listActiveLocations } from "@/server/services/catalog.service";
 import { endOfDay, isIsoDate, startOfDay } from "@/server/services/report.service";
 import { listCountVariances } from "@/server/services/stock-count.service";
-import { DatePicker } from "@/components/ui/DatePicker";
-import { Select } from "@/components/ui/Dropdown";
+import { ListFilter } from "@/components/ui/ListFilter";
 import { PackEquivalent } from "@/components/ui/PackEquivalent";
 import { StatCard } from "@/components/ui/StatCard";
 import { Tag } from "@/components/ui/Tag";
@@ -39,40 +39,24 @@ export default async function CountVariancesPage({
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Count variances</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Posted stock counts: what was counted against what the ledger expected, per location and batch, with the reason
-          given for each difference. Short means less on the shelf than expected; over means more. Each difference was
-          written to the ledger as an adjustment when the count was posted.
-        </p>
-      </div>
+      <h1 className="sr-only">Count variances</h1>
 
-      <form method="get" className="flex flex-wrap items-end gap-3">
-        <div className="flex flex-col gap-1 text-sm font-medium">
-          <span>From</span>
-          <DatePicker name="from" defaultValue={from} ariaLabel="From date" required />
-        </div>
-        <div className="flex flex-col gap-1 text-sm font-medium">
-          <span>To</span>
-          <DatePicker name="to" defaultValue={to} ariaLabel="To date" required />
-        </div>
-        <div className="flex flex-col gap-1 text-sm font-medium">
-          <span>Location</span>
-          <div className="w-52">
-            <Select
-              name="location"
-              ariaLabel="Location"
-              emptyLabel="All locations"
-              defaultValue={locationId ?? ""}
-              options={locations.map((l) => ({ value: l.id, label: l.name }))}
-            />
-          </div>
-        </div>
-        <button type="submit" className="rounded-lg border border-line bg-surface px-4 py-2 text-sm font-medium hover:bg-brand-soft">
-          Show
-        </button>
-      </form>
+      {/* Export and the filter sit together at the top right. Export stays (greyed out) when a filter leaves no rows. */}
+      <div className="flex items-center justify-end gap-3">
+        <div data-export-slot="always" className="contents" />
+        <ListFilter
+          alignRight
+          filters={[
+            { param: "from", label: "From", kind: "date", fallback: from },
+            { param: "to", label: "To", kind: "date", fallback: to },
+            {
+              param: "location",
+              label: "Location",
+              options: [{ value: "", label: "All locations" }, ...locations.map((l) => ({ value: l.id, label: l.name }))],
+            },
+          ]}
+        />
+      </div>
 
       <div className="grid gap-4 sm:grid-cols-3 lg:grid-cols-6">
         <StatCard value={report.linesCounted} label="figures counted" />
@@ -109,21 +93,21 @@ export default async function CountVariancesPage({
                 </td>
                 <td className={`${tdClass} font-mono`}>{r.batchCode}</td>
                 <td className={tdClass}>
-                  {r.counted}
+                  {formatQuantity(r.counted)}
                   {r.kind === "PACKS" ? (
-                    <PackEquivalent quantity={r.counted} unit={r.unit} packSize={r.packSize} confirmed={r.packSizeConfirmed} />
+                    <PackEquivalent quantity={r.counted} unit={r.unit} packSize={r.packSize} />
                   ) : null}
                 </td>
                 <td className={tdClass}>
-                  {r.expected}
+                  {formatQuantity(r.expected)}
                   {r.kind === "PACKS" ? (
-                    <PackEquivalent quantity={r.expected} unit={r.unit} packSize={r.packSize} confirmed={r.packSizeConfirmed} />
+                    <PackEquivalent quantity={r.expected} unit={r.unit} packSize={r.packSize} />
                   ) : null}
                 </td>
                 <td className={tdClass}>
                   <Tag tone="bad">
                     {r.variance > 0 ? "+" : ""}
-                    {r.variance}
+                    {formatQuantity(r.variance)}
                   </Tag>
                 </td>
                 <td className={tdClass}>

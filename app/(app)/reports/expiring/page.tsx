@@ -1,9 +1,10 @@
-import Link from "next/link";
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { EXPIRY_WINDOWS, listExpiringStock } from "@/server/services/report.service";
 import { PackEquivalent } from "@/components/ui/PackEquivalent";
 import { Tag } from "@/components/ui/Tag";
-import { tableClass, tabClass, tdClass, thClass } from "@/components/ui/styles";
+import { tableClass, tdClass, thClass } from "@/components/ui/styles";
+import { ListFilter } from "@/components/ui/ListFilter";
 import { Pagination } from "@/components/ui/Pagination";
 import { pageOfArray, parsePage } from "@/lib/pagination";
 
@@ -25,35 +26,24 @@ export default async function ExpiringStockPage({
   const { days, page } = await searchParams;
   const window = parseWindow(days);
   const rows = await listExpiringStock(window);
-  const expired = rows.filter((r) => r.daysLeft < 0).length;
   const rowPage = pageOfArray(rows, parsePage(page));
 
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Expiring stock</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Stock on the shelf at each location that expires within the chosen window, soonest first. Stock that has
-          already expired is listed too: it is blocked from dispatch and issue, but someone should take it off the
-          shelf. Bottles already issued to a patient are not counted.
-        </p>
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          <nav aria-label="Expiry window" className="flex gap-1 overflow-x-auto rounded-xl bg-[var(--track)] p-1">
-            {EXPIRY_WINDOWS.map((d) => (
-              <Link
-                key={d}
-                href={`/reports/expiring?days=${d}`}
-                aria-current={d === window ? "page" : undefined}
-                className={tabClass(d === window)}
-              >
-                Within {d} days
-              </Link>
-            ))}
-          </nav>
-          <span className="text-sm text-zinc-500">
-            {rows.length} {rows.length === 1 ? "line" : "lines"}
-            {expired > 0 ? `, ${expired} already expired` : ""}
-          </span>
+        <h1 className="sr-only">Expiring stock</h1>
+        <div className="flex flex-wrap items-center gap-3">
+          {/* 30 days is what the page shows with no filter on, so it is the first ("no filter") choice. */}
+          <ListFilter
+            filters={[
+              {
+                param: "days",
+                label: "Expiring within",
+                searchable: false,
+                options: EXPIRY_WINDOWS.map((d) => ({ value: d === 30 ? "" : String(d), label: `Within ${d} days` })),
+              },
+            ]}
+          />
         </div>
       </div>
 
@@ -88,8 +78,8 @@ export default async function ExpiringStockPage({
                 <td className={`${tdClass} font-mono`}>{r.batchCode}</td>
                 <td className={tdClass}>{r.locationName}</td>
                 <td className={tdClass}>
-                  {r.quantity}
-                  <PackEquivalent quantity={r.quantity} unit={r.unit} packSize={r.packSize} confirmed={r.packSizeConfirmed} />
+                  {formatQuantity(r.quantity)}
+                  <PackEquivalent quantity={r.quantity} unit={r.unit} packSize={r.packSize} />
                 </td>
               </tr>
             ))}

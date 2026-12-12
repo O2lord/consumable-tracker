@@ -24,7 +24,7 @@ export default async function ReceivedBatchesPage({
 }: {
   searchParams: Promise<{ batches?: string; page?: string }>;
 }) {
-  await requirePermission("stock_in");
+  await requirePermission("view_stock_in");
   const { batches, page } = await searchParams;
   const codes = [...new Set((batches ?? "").split(",").map((c) => c.trim()).filter(Boolean))];
   if (codes.length === 0) notFound();

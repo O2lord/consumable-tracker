@@ -59,6 +59,9 @@ export function FloatingList({
   alignRight?: boolean;
 }) {
   const [style, setStyle] = useState<CSSProperties | null>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  // Where the list's left edge must sit so that it stays inside the window, or null when its natural place already fits.
+  const [fitLeft, setFitLeft] = useState<number | null>(null);
 
   useLayoutEffect(() => {
     const update = () => {
@@ -86,13 +89,28 @@ export function FloatingList({
     };
   }, [anchor, tall, alignRight]);
 
+  // A field near either side of the window (a date at the top right of a page) would draw its list past the edge, so
+  // once the list has its size, it is moved back inside, keeping a small gap to the edge.
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!style || !box) return;
+    const gap = 12;
+    const w = box.offsetWidth;
+    const natural = alignRight ? window.innerWidth - Number(style.right ?? 0) - w : Number(style.left ?? 0);
+    const clamped = Math.max(gap, Math.min(natural, window.innerWidth - gap - w));
+    const next = Math.abs(clamped - natural) < 0.5 ? null : clamped;
+    setFitLeft((prev) => (prev === next ? prev : next));
+  }, [style, alignRight]);
+
   if (!style) return null;
+  const placed: CSSProperties = fitLeft === null ? style : { ...style, left: fitLeft, right: "auto" };
   const host = anchor.current?.closest("dialog") ?? document.body;
   return createPortal(
     <div
+      ref={boxRef}
       role={role}
       data-floating-list
-      style={style}
+      style={placed}
       className="fixed z-[200] w-max max-w-[min(24rem,calc(100vw-1.5rem))] overflow-y-auto rounded-lg border border-line bg-surface py-1 shadow-lg"
     >
       {children}
@@ -254,6 +272,8 @@ interface SelectProps {
    * dropdown, so no list ever needs scrolling to find one; pass false to turn it off.
    */
   searchable?: boolean;
+  /** A small decorative icon drawn inside the field, before the chosen value (for example a map pin). */
+  icon?: ReactNode;
 }
 
 /** A styled replacement for <select>: pick one value from a fixed list. Submits through a hidden input. */
@@ -268,6 +288,7 @@ export function Select({
   ariaLabel,
   onChange,
   searchable,
+  icon,
 }: SelectProps) {
   const [inner, setInner] = useState(defaultValue ?? "");
   const value = controlled ?? inner;
@@ -334,7 +355,10 @@ export function Select({
         aria-label={ariaLabel}
         className={`${inputClass} flex w-full items-center justify-between gap-2 text-left`}
       >
-        <span className={shownLabel ? "" : "text-muted"}>{shownLabel || placeholder}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          {icon}
+          <span className={shownLabel ? "" : "text-muted"}>{shownLabel || placeholder}</span>
+        </span>
         <Chevron open={open} />
       </button>
       {open ? (
@@ -376,10 +400,20 @@ export function Select({
   );
 }
 
+/** A choice in a MultiSelect. `short`, when given, is what the picked tag shows instead of `label` (a code for a full name). */
+interface MultiOption {
+  value: string;
+  label: string;
+  short?: string;
+}
+
 interface MultiSelectProps {
-  name: string;
-  /** Everything that can be picked. */
-  options: readonly string[];
+  /** Form field name. Leave out when the picker only reports its choice through `onChange`. */
+  name?: string;
+  /** Called with the full list of picked values every time it changes. */
+  onChange?: (values: string[]) => void;
+  /** Everything that can be picked: plain values, or a value with a different label to show (an id and a name). */
+  options: readonly (string | MultiOption)[];
   /** Picked when the form opens. A value that is not in `options` is still shown and kept. */
   defaultValues?: readonly string[];
   placeholder?: string;
@@ -391,7 +425,7 @@ interface MultiSelectProps {
  * can be picked in one go. Submits as one comma-separated field (for example "GEL, EDTA"), the same shape
  * as typing them by hand.
  */
-export function MultiSelect({ name, options, defaultValues = [], placeholder = "None", ariaLabel }: MultiSelectProps) {
+export function MultiSelect({ name, onChange, options, defaultValues = [], placeholder = "None", ariaLabel }: MultiSelectProps) {
   const [picked, setPicked] = useState<string[]>([...defaultValues]);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -399,14 +433,35 @@ export function MultiSelect({ name, options, defaultValues = [], placeholder = "
   const ref = useClickOutside(open, () => setOpen(false));
 
   // Anything already saved stays listed even if it is not one of the usual choices.
-  const all = useMemo(() => [...options, ...defaultValues.filter((v) => !options.includes(v))], [options, defaultValues]);
+  const all = useMemo(() => {
+    const base: MultiOption[] = options.map((o) => (typeof o === "string" ? { value: o, label: o } : o));
+    const extra: MultiOption[] = defaultValues.filter((v) => !base.some((b) => b.value === v)).map((v) => ({ value: v, label: v }));
+    return [...base, ...extra];
+  }, [options, defaultValues]);
+  const labelOf = (value: string) => all.find((o) => o.value === value)?.label ?? value;
+  // The picked tag shows the short form (a test's code) when the choice has one.
+  const tagOf = (value: string) => all.find((o) => o.value === value)?.short ?? labelOf(value);
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return q ? all.filter((o) => o.toLowerCase().includes(q)) : all;
+    return q ? all.filter((o) => o.label.toLowerCase().includes(q)) : all;
   }, [all, query]);
 
+  const update = (next: string[]) => {
+    setPicked(next);
+    onChange?.(next);
+  };
   const toggle = (option: string) =>
-    setPicked((current) => (current.includes(option) ? current.filter((v) => v !== option) : [...current, option]));
+    update(picked.includes(option) ? picked.filter((v) => v !== option) : [...picked, option]);
+
+  // Select all / clear all act on what the search box currently shows.
+  const visibleValues = visible.map((o) => o.value);
+  const allVisiblePicked = visibleValues.length > 0 && visibleValues.every((v) => picked.includes(v));
+  const toggleAll = () =>
+    update(
+      allVisiblePicked
+        ? picked.filter((v) => !visibleValues.includes(v))
+        : [...picked, ...visibleValues.filter((v) => !picked.includes(v))],
+    );
 
   const openList = () => {
     setQuery("");
@@ -429,35 +484,74 @@ export function MultiSelect({ name, options, defaultValues = [], placeholder = "
       else setActive((i) => Math.max(0, i - 1));
     } else if ((event.key === "Enter" || (event.key === " " && !typing)) && open) {
       event.preventDefault();
-      if (visible[active]) toggle(visible[active]);
+      if (visible[active]) toggle(visible[active].value);
     }
   };
 
   return (
     <div ref={ref} className="relative">
-      <input type="hidden" name={name} value={picked.join(", ")} />
-      <button
-        type="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-label={ariaLabel}
-        onClick={() => (open ? setOpen(false) : openList())}
-        onKeyDown={onKeyDown}
-        className={`${inputClass} flex w-full items-center justify-between gap-2 text-left`}
+      {name ? <input type="hidden" name={name} value={picked.join(", ")} /> : null}
+      <div
+        onClick={(event) => {
+          // The field sits inside a <label>, which would forward this click to the first button in the field and
+          // toggle the list a second time (open, then shut). Cancelling the default stops that.
+          event.preventDefault();
+          if (open) setOpen(false);
+          else openList();
+        }}
+        className={`${inputClass} flex w-full cursor-pointer items-center justify-between gap-2 text-left`}
       >
         <span className="flex min-w-0 flex-wrap items-center gap-1.5">
           {picked.length === 0 ? (
             <span className="text-muted">{placeholder}</span>
           ) : (
             picked.map((v) => (
-              <span key={v} className="rounded-md bg-brand-soft px-2 py-0.5 text-sm font-medium text-ink">
-                {v}
+              <span
+                key={v}
+                className="inline-flex items-center gap-1 rounded-md bg-brand-soft py-0.5 pl-2 pr-1 text-sm font-medium text-ink"
+              >
+                {tagOf(v)}
+                <button
+                  type="button"
+                  aria-label={`Remove ${labelOf(v)}`}
+                  onClick={(event) => {
+                    event.stopPropagation(); // remove without opening the list
+                    toggle(v);
+                  }}
+                  className="flex h-4 w-4 items-center justify-center rounded text-xs leading-none hover:bg-black/10"
+                >
+                  ×
+                </button>
               </span>
             ))
           )}
         </span>
-        <Chevron open={open} />
-      </button>
+        <span className="flex shrink-0 items-center gap-1">
+          {picked.length > 0 ? (
+            <button
+              type="button"
+              aria-label="Clear all"
+              onClick={(event) => {
+                event.stopPropagation();
+                update([]);
+              }}
+              className="flex h-5 w-5 items-center justify-center rounded text-sm leading-none text-muted hover:bg-black/10"
+            >
+              ×
+            </button>
+          ) : null}
+          <button
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded={open}
+            aria-label={ariaLabel}
+            onKeyDown={onKeyDown}
+            className="flex items-center"
+          >
+            <Chevron open={open} />
+          </button>
+        </span>
+      </div>
       {open ? (
         <FloatingList anchor={ref}>
           <div className="sticky top-0 z-10 bg-surface px-2 pb-1 pt-1">
@@ -474,17 +568,27 @@ export function MultiSelect({ name, options, defaultValues = [], placeholder = "
               autoComplete="off"
               className={`${inputClass} w-full py-1.5 text-sm`}
             />
+            {visible.length > 0 ? (
+              <div className="mt-1 flex items-center justify-between px-2 text-sm font-medium">
+                <button type="button" onClick={toggleAll} disabled={allVisiblePicked} className="py-1 text-brand hover:underline disabled:opacity-40 disabled:no-underline">
+                  {query.trim() ? "Select all shown" : "Select all"}
+                </button>
+                <button type="button" onClick={() => update(picked.filter((v) => !visibleValues.includes(v)))} disabled={!visibleValues.some((v) => picked.includes(v))} className="py-1 text-muted hover:underline disabled:opacity-40 disabled:no-underline">
+                  Clear
+                </button>
+              </div>
+            ) : null}
           </div>
           {visible.map((option, i) => {
-            const selected = picked.includes(option);
+            const selected = picked.includes(option.value);
             return (
               <button
-                key={option}
+                key={option.value}
                 type="button"
                 role="option"
                 aria-selected={selected}
                 onMouseEnter={() => setActive(i)}
-                onClick={() => toggle(option)}
+                onClick={() => toggle(option.value)}
                 className={`${optionClass(i === active, selected)} flex items-center gap-2`}
               >
                 <span
@@ -495,7 +599,7 @@ export function MultiSelect({ name, options, defaultValues = [], placeholder = "
                 >
                   {selected ? "✓" : ""}
                 </span>
-                {option}
+                {option.label}
               </button>
             );
           })}
@@ -556,7 +660,9 @@ export function Combobox({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Escape" && open) {
+    if (event.key === "Tab") {
+      setOpen(false);
+    } else if (event.key === "Escape" && open) {
       event.preventDefault();
       setOpen(false);
     } else if (event.key === "ArrowDown") {
@@ -590,6 +696,7 @@ export function Combobox({
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)} // clicking the box again reopens the list after a pick
           onKeyDown={onKeyDown}
           className={`${inputClass} w-full pr-9 ${className ?? ""}`}
         />

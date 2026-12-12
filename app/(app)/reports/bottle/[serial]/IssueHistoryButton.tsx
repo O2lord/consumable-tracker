@@ -62,7 +62,7 @@ export function IssueHistoryButton({ rows, serial }: { rows: IssueRow[]; serial:
             </table>
           </div>
           <div className="mt-4 flex justify-end">
-            <Link href={`/distribution/issue/${encodeURIComponent(serial)}`} className={`${buttonClass} text-sm`}>
+            <Link href={`/lab/usage/issue/${encodeURIComponent(serial)}`} className={`${buttonClass} text-sm`}>
               Go to issue page
             </Link>
           </div>

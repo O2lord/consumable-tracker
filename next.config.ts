@@ -13,8 +13,12 @@ const nextConfig: NextConfig = {
     // origin. Allow the ngrok tunnel so actions work when the app is opened through it.
     serverActions: {
       allowedOrigins: ["alene-offscreen-unprevalently.ngrok-free.dev", "*.trycloudflare.com"],
+      // Login pictures are uploaded through a server action (up to 5 MB each); the default limit is 1 MB.
+      bodySizeLimit: "6mb",
     },
   },
+  // Produces a small self-contained server in .next/standalone, which the Dockerfile copies into the image.
+  output: "standalone",
   cacheComponents: true,
   partialPrefetching: true,
   // Dev only: let phones and other computers on the local network (and the ngrok tunnel) load the dev
@@ -28,7 +32,22 @@ const nextConfig: NextConfig = {
   ],
   // The app has no landing page: / goes to the dashboard, whose proxy/layout sends signed-out visitors to /login.
   async redirects() {
-    return [{ source: "/", destination: "/dashboard", permanent: false }];
+    return [
+      { source: "/", destination: "/dashboard", permanent: false },
+      // Old addresses from before the sidebar and the URLs were brought into line. Kept so bookmarks still work.
+      { source: "/distribution/issue/:path*", destination: "/lab/usage/issue/:path*", permanent: true },
+      { source: "/distribution/used/:path*", destination: "/lab/usage/used/:path*", permanent: true },
+      { source: "/distribution/return/:path*", destination: "/lab/usage/return/:path*", permanent: true },
+      { source: "/distribution/handoffs/:path*", destination: "/lab/usage/handoffs/:path*", permanent: true },
+      { source: "/distribution/void/:path*", destination: "/lab/usage/void/:path*", permanent: true },
+      { source: "/distribution/receive/:path*", destination: "/store/receive/:path*", permanent: true },
+      { source: "/distribution/stock/:path*", destination: "/store/stock/:path*", permanent: true },
+      { source: "/distribution/counts/:path*", destination: "/store/stock/counts/:path*", permanent: true },
+      { source: "/distribution", destination: "/lab/usage/issue", permanent: true },
+      { source: "/reports/registers/:path*", destination: "/lab/registers/:path*", permanent: true },
+      { source: "/admin/item-types/:path*", destination: "/lab/item-types/:path*", permanent: true },
+      { source: "/admin/test-catalog/:path*", destination: "/lab/test-catalog/:path*", permanent: true },
+    ];
   },
   // The service worker must always be fetched fresh, or a fix to it would never reach the devices.
   async headers() {

@@ -61,7 +61,7 @@ export async function assertTransferWithinRequest(
   // One row per item and unit: a line counted in loose pieces must be filled with pieces, and a line counted in
   // packs with packs, because the two numbers cannot be added together.
   const adding = await tx.execute<{ item_type_id: string; item_name: string; in_pieces: boolean; total: number }>(sql`
-    select it.id as item_type_id, it.name as item_name, ti.in_pieces, sum(ti.quantity_dispatched)::int as total
+    select it.id as item_type_id, it.name as item_name, ti.in_pieces, sum(ti.quantity_dispatched)::double precision as total
     from consumables.transfer_items ti
     left join consumables.units u on u.id = ti.unit_id
     left join consumables.batches b on b.id = ti.batch_id
@@ -101,7 +101,7 @@ export async function syncRequestFromTransfers(tx: Tx, requestId: string): Promi
 
   const totals = await tx.execute<{ item_type_id: string; dispatched: number; received: number }>(sql`
     select it.id as item_type_id,
-      coalesce(sum(ti.quantity_dispatched), 0)::int as dispatched,
+      coalesce(sum(ti.quantity_dispatched), 0)::double precision as dispatched,
       coalesce(sum(
         case
           when t.status in ('RECEIVED', 'RECEIVED_WITH_DISCREPANCY', 'DISCREPANCY_RESOLVED') then
@@ -112,7 +112,7 @@ export async function syncRequestFromTransfers(tx: Tx, requestId: string): Promi
             end
           else 0
         end
-      ), 0)::int as received
+      ), 0)::double precision as received
     from consumables.transfers t
     join consumables.transfer_items ti on ti.transfer_id = t.id
     left join consumables.units u on u.id = ti.unit_id

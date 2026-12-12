@@ -61,7 +61,7 @@ export function LocationBreakdown({
             const total = sumOf(l.counts);
             return (
               <div key={l.name} className="border-t border-line py-2.5">
-                <div className="mb-1.5 flex justify-between font-semibold">
+                <div className="mb-1.5 flex justify-between font-medium">
                   <span>{l.name}</span>
                   <span className="tabular-nums">{total}</span>
                 </div>
@@ -93,7 +93,7 @@ export function LocationBreakdown({
           })}
 
           <div className="border-t border-line pt-2.5">
-            <div className="mb-2 flex justify-between font-semibold">
+            <div className="mb-2 flex justify-between font-medium">
               <span>Total</span>
               <span className="tabular-nums">{sumOf(totals)}</span>
             </div>

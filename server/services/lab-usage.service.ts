@@ -8,6 +8,7 @@ import { NotFoundError, ValidationError } from "../domain/errors";
 import { resolveWorkLocation } from "../domain/issue-rules";
 import type { Actor } from "../domain/types";
 import { isPackUnit } from "../../lib/pack-size";
+import { acceptsDecimals, quantityProblem, roundQuantity } from "../../lib/units";
 import { usageReasonLabel } from "../../lib/usage-reasons";
 import { labUsageSchema, type LabUsageInput } from "../../types/issue";
 import { parsePackCode } from "../../lib/serial";
@@ -165,8 +166,19 @@ export async function recordLabUsage(rawInput: LabUsageInput, actor: Actor, conn
       const inPieces = packSize !== undefined;
       const counted = testItems.has(line.itemTypeId);
 
+      // Whole numbers, except for an item counted in a measured unit (litre, mL, kg), which can be used in parts.
+      // Loose pieces and tests are always whole.
+      const unit = itemRows.find((r) => r.id === line.itemTypeId)?.unitOfMeasure;
+      if (counted) {
+        if (!Number.isInteger(line.quantity) || line.accounted.some((a) => !Number.isInteger(a.quantity))) {
+          throw new ValidationError(`${itemName}: tests are counted as whole numbers`);
+        }
+      } else {
+        const problem = quantityProblem(roundQuantity(line.quantity), !inPieces && acceptsDecimals(unit));
+        if (problem) throw new ValidationError(`${itemName}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+      }
+
       if (!counted) {
-        if (line.quantity < 1) throw new ValidationError(`Enter a quantity of at least 1 for ${itemName}`);
         if (line.accounted.length > 0 || line.finished) {
           throw new ValidationError(`${itemName} is not counted in tests, so it has no reasons to account for`);
         }
@@ -184,7 +196,7 @@ export async function recordLabUsage(rawInput: LabUsageInput, actor: Actor, conn
                 note: a.note?.trim() || null,
               })),
             ].filter((p) => p.pieces > 0)
-          : [{ pieces: line.quantity, kind: null, reason: null, note: null }];
+          : [{ pieces: roundQuantity(line.quantity), kind: null, reason: null, note: null }];
       if (parts.length === 0) {
         throw new ValidationError(`Enter the tests done for ${itemName}, or account for what was used`);
       }
@@ -294,7 +306,7 @@ export async function recordLabUsage(rawInput: LabUsageInput, actor: Actor, conn
 
       lines.push({
         itemName,
-        quantity: counted ? line.quantity : parts.reduce((sum, p) => sum + p.pieces, 0),
+        quantity: counted ? line.quantity : roundQuantity(parts.reduce((sum, p) => sum + p.pieces, 0)),
         inPieces,
         batchCodes: [...new Set(batchCodes)],
         tests: counted,

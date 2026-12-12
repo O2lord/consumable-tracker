@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { getBatchSummary } from "@/server/services/labels.service";
 import { getBatchParts } from "@/server/services/transfer.service";
 import { listCartonsOfBatch, listLoosePacksOfBatch } from "@/server/services/containment.service";
@@ -17,6 +18,7 @@ import { LabelButtons } from "../LabelButtons";
 import { BackLink, PrintedTag, RowActions, ShowingNote } from "../ContainmentBits";
 import { BatchTabs } from "./BatchTabs";
 import { describeRequestQuantity, isPackUnit } from "@/lib/pack-size";
+import { ExportDetails } from "@/components/ui/ExportDetails";
 
 export const metadata = { title: "Batch labels" };
 
@@ -26,7 +28,7 @@ export const metadata = { title: "Batch labels" };
  * what is inside it. Labels are printed one level at a time from those pages, never everything at once.
  */
 export default async function BatchLabelsPage({ params }: { params: Promise<{ batchCode: string }> }) {
-  await requirePermission("stock_in");
+  await requirePermission("view_stock_in");
   const { batchCode } = await params;
   const batch = await getBatchSummary(batchCode);
   if (!batch) notFound();
@@ -44,8 +46,31 @@ export default async function BatchLabelsPage({ params }: { params: Promise<{ ba
   // With cartons, the packs are reached through them. Without, the packs are the level under the batch.
   const packRows = !hasCartons && hasPacks ? await listLoosePacksOfBatch(batch.id) : [];
 
+  // What the Export button prints above the table: the batch code is the title row, the rest is what the page says about it.
+  const exportDetails = [
+    { label: "Item", value: batch.itemName },
+    { label: "Quantity", value: isSerial ? String(batch.quantity) : describeRequestQuantity(batch.quantity, batch.unit, false) },
+    ...(!isSerial && isPackUnit(batch.unit) && batch.packSize > 1
+      ? [{ label: "Pieces in all", value: (batch.quantity * batch.packSize).toLocaleString("en-GB") }]
+      : []),
+    ...(batch.storeName ? [{ label: "In", value: batch.storeName }] : []),
+    ...(batch.deliveryCode ? [{ label: "Delivery", value: batch.deliveryCode }] : []),
+    ...(batch.lotNo ? [{ label: "Lot", value: batch.lotNo }] : []),
+    ...(batch.expiryDate ? [{ label: "Expiry", value: String(batch.expiryDate) }] : []),
+    ...(batch.supplier ? [{ label: "Supplier", value: batch.supplier }] : []),
+    ...(hasCartons && batch.cartonContents
+      ? [
+          {
+            label: "Received as",
+            value: `${batch.cartonCount.toLocaleString("en-GB")} ${batch.cartonCount === 1 ? "carton" : "cartons"} of ${batch.cartonContents.pieces.toLocaleString("en-GB")} ${batch.cartonContents.pieces === 1 ? "piece" : "pieces"}`,
+          },
+        ]
+      : []),
+  ];
+
   return (
     <div className="flex flex-col gap-5">
+      <ExportDetails title="Batch" heading={batch.code} details={exportDetails} />
       <div>
         <BackLink href={batch.deliveryCode ? `/store/stock-in/delivery/${batch.deliveryCode}` : "/store/stock-in"} />
         <span className="inline-flex items-center gap-1.5 rounded-full bg-ok-soft px-2.5 py-0.5 text-xs font-semibold text-ok">
@@ -59,6 +84,7 @@ export default async function BatchLabelsPage({ params }: { params: Promise<{ ba
             {isSerial ? batch.quantity : describeRequestQuantity(batch.quantity, batch.unit, false)} x {batch.itemName}
           </h1>
           <LabelButtons batch={batch.code} only="batch" label="Print batch label" single />
+          <div data-export-slot className="contents" />
         </div>
         <p className={pageSubtitleClass}>
           {!isSerial && isPackUnit(batch.unit) && batch.packSize > 1
@@ -85,10 +111,6 @@ export default async function BatchLabelsPage({ params }: { params: Promise<{ ba
                     <h2 className="text-[17px] font-semibold">
                       Cartons <span className="font-normal text-muted">({batch.cartonCount.toLocaleString("en-GB")})</span>
                     </h2>
-                    <p className="mt-1 max-w-xl text-sm text-zinc-500">
-                      Open a carton to see the {packNounPlural} in it and print their labels. Packs and bottles are
-                      printed from inside their carton, so only what you need comes out.
-                    </p>
                   </div>
                   <LabelButtons batch={batch.code} only="cartons" label="Print carton labels" />
                 </div>
@@ -132,10 +154,6 @@ export default async function BatchLabelsPage({ params }: { params: Promise<{ ba
                       {packNoun === "roll" ? "Rolls" : "Packs"}{" "}
                       <span className="font-normal text-muted">({batch.packCount.toLocaleString("en-GB")})</span>
                     </h2>
-                    <p className="mt-1 max-w-xl text-sm text-zinc-500">
-                      This stock came in with no cartons. Open {packNoun === "roll" ? "a roll" : "a pack"} to see what
-                      is in it and print its labels.
-                    </p>
                   </div>
                   <LabelButtons batch={batch.code} only="packs" label={`Print ${packNoun} labels`} />
                 </div>
@@ -195,10 +213,6 @@ export default async function BatchLabelsPage({ params }: { params: Promise<{ ba
             ) : (
               <section className={`${panelClass} flex flex-col gap-2`}>
                 <h2 className="text-[17px] font-semibold">Batch label only</h2>
-                <p className="text-sm text-zinc-500">
-                  This stock was received before pack labels existed, so there are no labels for the individual packs.
-                  One barcode identifies the whole batch: print as many copies of the batch label as you need.
-                </p>
               </section>
             )}
           </>
@@ -221,7 +235,7 @@ export default async function BatchLabelsPage({ params }: { params: Promise<{ ba
                     <tr key={p.letter}>
                       <td className={`${tdClass} font-semibold`}>{p.letter}</td>
                       <td className={tdClass}>{p.toName}</td>
-                      <td className={tdClass}>{p.quantity}</td>
+                      <td className={tdClass}>{formatQuantity(p.quantity)}</td>
                       <td className={`${tdClass} font-mono`}>
                         <Link href={`/store/transfers/${p.transferCode}`} className="underline">
                           {p.transferCode}

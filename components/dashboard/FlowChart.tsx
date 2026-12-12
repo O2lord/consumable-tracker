@@ -1,11 +1,17 @@
 import { dayLabel, type DayFlow } from "@/lib/dashboard";
+import type { FlowKind } from "@/server/services/dashboard.service";
 import { ChartCard, Legend } from "./ChartCard";
 
 const W = 330;
 const H = 120;
 
-/** Paired bars per day: issued next to returned. Pure SVG, so it renders on the server with no script. */
-export function FlowChart({ flow, range, period }: { flow: DayFlow[]; range: number; period?: string }) {
+/**
+ * Paired bars per day. An outlet shows issued next to returned; a store shows what it sent out next to what the outlets
+ * received, because a store never issues or takes returns. Pure SVG, so it renders on the server with no script.
+ */
+export function FlowChart({ flow, range, period, kind = "issued" }: { flow: DayFlow[]; range: number; period?: string; kind?: FlowKind }) {
+  const [first, second] = kind === "distributed" ? ["Sent out", "Received"] : ["Issued", "Returned"];
+  const title = kind === "distributed" ? "Sent to outlets vs received" : "Issued vs returned";
   const max = Math.max(1, ...flow.flatMap((d) => [d.issued, d.returned]));
   const slot = W / flow.length;
   const barW = Math.max(2, Math.min(14, slot * 0.34));
@@ -18,10 +24,10 @@ export function FlowChart({ flow, range, period }: { flow: DayFlow[]; range: num
   const periodText = period ?? `last ${range} days`;
 
   return (
-    <ChartCard title={`Issued vs returned, ${periodText}`}>
+    <ChartCard title={`${title}, ${periodText}`}>
       <svg
         role="img"
-        aria-label={`Issued ${totalIssued} and returned ${totalReturned} over ${period ?? `the last ${range} days`}`}
+        aria-label={`${first} ${totalIssued} and ${second.toLowerCase()} ${totalReturned} over ${period ?? `the last ${range} days`}`}
         viewBox={`0 0 ${W} ${H + 18}`}
         className="block h-auto w-full"
       >
@@ -31,7 +37,7 @@ export function FlowChart({ flow, range, period }: { flow: DayFlow[]; range: num
           const returnedH = (d.returned / max) * H;
           return (
             <g key={d.day}>
-              <title>{`${d.day}: ${d.issued} issued, ${d.returned} returned`}</title>
+              <title>{`${d.day}: ${d.issued} ${first.toLowerCase()}, ${d.returned} ${second.toLowerCase()}`}</title>
               <rect x={x} y={H - issuedH} width={barW} height={issuedH} rx={3} fill="var(--chart-green)" />
               <rect x={x + barW + 3} y={H - returnedH} width={barW} height={returnedH} rx={3} fill="var(--chart-green-soft)" />
               {i % labelEvery === 0 ? (
@@ -45,8 +51,8 @@ export function FlowChart({ flow, range, period }: { flow: DayFlow[]; range: num
       </svg>
       <Legend
         items={[
-          { label: `Issued ${totalIssued}`, color: "var(--chart-green)" },
-          { label: `Returned ${totalReturned}`, color: "var(--chart-green-soft)" },
+          { label: `${first} ${totalIssued}`, color: "var(--chart-green)" },
+          { label: `${second} ${totalReturned}`, color: "var(--chart-green-soft)" },
         ]}
       />
     </ChartCard>

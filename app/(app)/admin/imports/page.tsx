@@ -12,13 +12,7 @@ export default async function ImportsPage() {
 
   return (
     <div className="flex flex-col gap-8">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Imports</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Investigations are not uploaded. The Chrome extension records each one from the staff portal the first time it is
-          opened or a bottle is issued against it.
-        </p>
-      </div>
+      <h1 className="sr-only">Imports</h1>
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard value={stats.total} label="investigations recorded" tone="brand" />

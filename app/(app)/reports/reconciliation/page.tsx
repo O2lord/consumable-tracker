@@ -1,9 +1,12 @@
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { listActiveLocations } from "@/server/services/catalog.service";
 import { endOfDay, getReconciliation, isIsoDate, startOfDay } from "@/server/services/report.service";
 import { tableClass, tdClass, thClass } from "@/components/ui/styles";
-import { DatePicker } from "@/components/ui/DatePicker";
-import { Select } from "@/components/ui/Dropdown";
+import { ExportDetails } from "@/components/ui/ExportDetails";
+import { ExportTableData } from "@/components/ui/ExportTableData";
+import { ListFilter } from "@/components/ui/ListFilter";
+import { datePresets, thisMonthRange } from "@/lib/date-presets";
 import { PackEquivalent } from "@/components/ui/PackEquivalent";
 import { StatCard } from "@/components/ui/StatCard";
 import { Tag } from "@/components/ui/Tag";
@@ -12,12 +15,9 @@ import { pageOfArray, parsePage } from "@/lib/pagination";
 
 export const metadata = { title: "Reconciliation" };
 
-const DAY = 24 * 3600 * 1000;
-const isoDay = (d: Date) => d.toISOString().slice(0, 10);
-
+// With no dates in the URL the report shows this month so far.
 function defaultRange() {
-  const now = new Date();
-  return { from: isoDay(new Date(now.getTime() - 30 * DAY)), to: isoDay(now) };
+  return thisMonthRange(new Date());
 }
 
 export default async function ReconciliationPage({
@@ -39,45 +39,79 @@ export default async function ReconciliationPage({
   const problems = rows.filter((r) => r.unaccounted !== null && r.unaccounted !== 0);
   const rowPage = pageOfArray(rows, parsePage(sp.page));
 
+  // What Export sends: every line the filters match, not just the page showing, with the same columns as the table.
+  const q = formatQuantity;
+  const exportColumns = [
+      "Item",
+      "Tracking",
+      "Start",
+      "Stocked",
+      "Received",
+      "Found",
+      "Dispatched",
+      "Issued",
+      "Used at bench",
+      "Packs opened",
+      "Returned used",
+      "Restocked",
+      "Voided / wasted",
+      "Taken for conversion",
+      "Made by conversion",
+      "Missing",
+      "End",
+      "Unaccounted",
+  ];
+  const exportRow = (r: (typeof rows)[number]) => [
+      r.itemName,
+      r.trackingMode === "SERIAL" ? "serialized" : "bulk",
+      q(r.opening),
+      q(r.stocked),
+      q(r.received),
+      q(r.found),
+      q(r.dispatched),
+      q(r.issued),
+      q(r.used),
+      q(r.opened),
+      q(r.returnedUsed),
+      q(r.restocked),
+      q(r.voidedOrWasted),
+      q(r.convertedOut),
+      q(r.convertedIn),
+      q(r.missing),
+      q(r.closing),
+      r.unaccounted === null ? "n/a" : q(r.unaccounted),
+  ];
+  // One table for each location, headed by its name, so a PDF of all locations starts each one on its own page.
+  const byLocation = new Map<string, typeof rows>();
+  for (const r of rows) byLocation.set(r.locationName, [...(byLocation.get(r.locationName) ?? []), r]);
+  const exportTables = [...byLocation.entries()].map(([heading, lines]) => ({
+    heading,
+    columns: exportColumns,
+    rows: lines.map(exportRow),
+  }));
+  const locationName = locations.find((l) => l.id === locationId)?.name ?? "All locations";
+
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Reconciliation</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          For each location and item: what was on the shelf at the start, what came in and went out during the period,
-          and what is there at the end. Everything is worked out from the ledger. Unaccounted is the units actually in
-          stock now minus what the ledger says should be there; it should always be 0. Bulk items have no separate count
-          to compare with, so they show n/a. Stock counted in loose pieces, such as millilitres from a 1 L bottle, comes
-          from a sealed pack that is opened first, so Packs opened shows those packs. Lab conversions have their own two
-          columns: what a conversion took off the shelf (whole units) and what it made.
-        </p>
-      </div>
+      <h1 className="sr-only">Reconciliation</h1>
 
-      <form method="get" className="flex flex-wrap items-end gap-3">
-        <div className="flex flex-col gap-1 text-sm font-medium">
-          <span>From</span>
-          <DatePicker name="from" defaultValue={from} ariaLabel="From date" required />
-        </div>
-        <div className="flex flex-col gap-1 text-sm font-medium">
-          <span>To</span>
-          <DatePicker name="to" defaultValue={to} ariaLabel="To date" required />
-        </div>
-        <div className="flex flex-col gap-1 text-sm font-medium">
-          <span>Location</span>
-          <div className="w-52">
-            <Select
-              name="location"
-              ariaLabel="Location"
-              emptyLabel="All locations"
-              defaultValue={locationId ?? ""}
-              options={locations.map((l) => ({ value: l.id, label: l.name }))}
-            />
-          </div>
-        </div>
-        <button type="submit" className="rounded-lg border border-line bg-surface px-4 py-2 text-sm font-medium hover:bg-brand-soft">
-          Show
-        </button>
-      </form>
+      {/* Export and the filter sit together at the top right. Export stays (greyed out) when a filter leaves no rows. */}
+      <div className="flex items-center justify-end gap-3">
+        <div data-export-slot="always" className="contents" />
+        <ListFilter
+          alignRight
+          datePresets={{ fromParam: "from", toParam: "to", presets: datePresets(new Date()) }}
+          filters={[
+            { param: "from", label: "From", kind: "date", fallback: from },
+            { param: "to", label: "To", kind: "date", fallback: to },
+            {
+              param: "location",
+              label: "Location",
+              options: [{ value: "", label: "All locations" }, ...locations.map((l) => ({ value: l.id, label: l.name }))],
+            },
+          ]}
+        />
+      </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
         <StatCard value={rows.length} label="location and item lines" />
@@ -90,6 +124,16 @@ export default async function ReconciliationPage({
           units concerned.
         </p>
       ) : null}
+
+      <ExportTableData tables={exportTables} together />
+      <ExportDetails
+        title="Reconciliation"
+        details={[
+          { label: "From", value: from },
+          { label: "To", value: to },
+          { label: "Location", value: locationName },
+        ]}
+      />
 
       <section className="overflow-x-auto rounded-xl border border-line bg-surface px-2 py-1">
         <table className={tableClass}>
@@ -124,25 +168,25 @@ export default async function ReconciliationPage({
                   <span className="block text-xs text-zinc-500">{r.trackingMode === "SERIAL" ? "serialized" : "bulk"}</span>
                 </td>
                 <td className={tdClass}>
-                  {r.opening}
-                  <PackEquivalent quantity={r.opening} unit={r.unit} packSize={r.packSize} confirmed={r.packSizeConfirmed} />
+                  {formatQuantity(r.opening)}
+                  <PackEquivalent quantity={r.opening} unit={r.unit} packSize={r.packSize} />
                 </td>
-                <td className={tdClass}>{r.stocked}</td>
-                <td className={tdClass}>{r.received}</td>
-                <td className={tdClass}>{r.found}</td>
-                <td className={tdClass}>{r.dispatched}</td>
-                <td className={tdClass}>{r.issued}</td>
-                <td className={tdClass}>{r.used}</td>
-                <td className={tdClass}>{r.opened}</td>
-                <td className={tdClass}>{r.returnedUsed}</td>
-                <td className={tdClass}>{r.restocked}</td>
-                <td className={tdClass}>{r.voidedOrWasted}</td>
-                <td className={tdClass}>{r.convertedOut}</td>
-                <td className={tdClass}>{r.convertedIn}</td>
-                <td className={tdClass}>{r.missing}</td>
+                <td className={tdClass}>{formatQuantity(r.stocked)}</td>
+                <td className={tdClass}>{formatQuantity(r.received)}</td>
+                <td className={tdClass}>{formatQuantity(r.found)}</td>
+                <td className={tdClass}>{formatQuantity(r.dispatched)}</td>
+                <td className={tdClass}>{formatQuantity(r.issued)}</td>
+                <td className={tdClass}>{formatQuantity(r.used)}</td>
+                <td className={tdClass}>{formatQuantity(r.opened)}</td>
+                <td className={tdClass}>{formatQuantity(r.returnedUsed)}</td>
+                <td className={tdClass}>{formatQuantity(r.restocked)}</td>
+                <td className={tdClass}>{formatQuantity(r.voidedOrWasted)}</td>
+                <td className={tdClass}>{formatQuantity(r.convertedOut)}</td>
+                <td className={tdClass}>{formatQuantity(r.convertedIn)}</td>
+                <td className={tdClass}>{formatQuantity(r.missing)}</td>
                 <td className={tdClass}>
-                  {r.closing}
-                  <PackEquivalent quantity={r.closing} unit={r.unit} packSize={r.packSize} confirmed={r.packSizeConfirmed} />
+                  {formatQuantity(r.closing)}
+                  <PackEquivalent quantity={r.closing} unit={r.unit} packSize={r.packSize} />
                 </td>
                 <td className={tdClass}>
                   {r.unaccounted === null ? (
@@ -150,7 +194,7 @@ export default async function ReconciliationPage({
                   ) : r.unaccounted === 0 ? (
                     <Tag tone="ok">0</Tag>
                   ) : (
-                    <Tag tone="bad">{r.unaccounted}</Tag>
+                    <Tag tone="bad">{formatQuantity(r.unaccounted)}</Tag>
                   )}
                 </td>
               </tr>

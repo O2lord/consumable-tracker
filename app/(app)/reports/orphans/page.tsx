@@ -19,21 +19,7 @@ export default async function OrphanIssuesPage({ searchParams }: { searchParams:
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Orphan issues</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Bottles issued against an investigation number the tracker has not seen on the staff portal. The Chrome
-          extension records every investigation it reads, so an issue made through the extension never shows here.
-          &quot;Not seen on the portal&quot; means the bottle was issued by typing the number in the Issue page: it may be
-          a typo or a made-up number. &quot;Different patient&quot; means the number exists but belongs to another hospital
-          number than the one recorded at issue.
-        </p>
-        <p className="mt-2 text-sm">
-          {stats.total === 0
-            ? "No investigations have been recorded yet, so any issue made without the extension will show here."
-            : `Checked against ${stats.total} investigations recorded from the portal.`}
-        </p>
-      </div>
+      <h1 className="sr-only">Orphan issues</h1>
 
       <section className="overflow-x-auto rounded-xl border border-line bg-surface px-2 py-1">
         <table className={tableClass}>

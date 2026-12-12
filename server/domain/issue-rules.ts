@@ -1,5 +1,6 @@
 import { sharedContainers } from "../../lib/containers";
 import { departmentOnlyMessage, referenceAllowedAt } from "../../lib/issue-location";
+import { formatQuantity, quantityProblem } from "../../lib/units";
 import { can, canWorkAtAnyLocation } from "../auth/permissions";
 import {
   AlreadyIssuedError,
@@ -101,18 +102,20 @@ export function assertCanIssueUnit(unit: IssueUnitFacts, workLocationId: string,
   }
 }
 
-/** Quantity must be a whole number within what the location holds. */
+/** Quantity must be a whole number (or up to 6 decimals when `allowDecimals`, for a measured unit) within what the location holds. */
 export function assertCanIssueQuantity(args: {
   quantity: number;
   available: number;
   expiryDate: string | null;
   today: string;
+  allowDecimals?: boolean;
 }): void {
-  const { quantity, available, expiryDate, today } = args;
-  if (!Number.isInteger(quantity) || quantity <= 0) throw new ValidationError("Enter a whole number greater than zero");
+  const { quantity, available, expiryDate, today, allowDecimals } = args;
+  const problem = quantityProblem(quantity, allowDecimals);
+  if (problem) throw new ValidationError(problem);
   if (isExpired(expiryDate, today)) throw new ExpiredStockError("This batch has expired and cannot be issued");
   if (quantity > available) {
-    throw new ValidationError(`Only ${Math.max(available, 0)} of this batch is at your location`);
+    throw new ValidationError(`Only ${formatQuantity(Math.max(available, 0))} of this batch is at your location`);
   }
 }
 
@@ -210,10 +213,11 @@ export function decideReturn(
 }
 
 /** A quantity can only come back (or be wasted) up to what is still out from this location. */
-export function assertCanReturnQuantity(quantity: number, outstanding: number): void {
-  if (!Number.isInteger(quantity) || quantity <= 0) throw new ValidationError("Enter a whole number greater than zero");
+export function assertCanReturnQuantity(quantity: number, outstanding: number, allowDecimals = false): void {
+  const problem = quantityProblem(quantity, allowDecimals);
+  if (problem) throw new ValidationError(problem);
   if (quantity > outstanding) {
-    throw new ValidationError(`Only ${Math.max(outstanding, 0)} of this batch is out from your location`);
+    throw new ValidationError(`Only ${formatQuantity(Math.max(outstanding, 0))} of this batch is out from your location`);
   }
 }
 

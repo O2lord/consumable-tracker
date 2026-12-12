@@ -6,6 +6,7 @@ import { itemTypes, locations, parLevels } from "../db/schema";
 import { NotFoundError, ValidationError } from "../domain/errors";
 import { isBelowMinimum, shortfallToTarget } from "../domain/stock-count-rules";
 import { isPackUnit } from "../../lib/pack-size";
+import { acceptsDecimals, quantityProblem, roundQuantity } from "../../lib/units";
 import { saveParLevelsSchema, type SaveParLevelsInput } from "../../types/stock-counts";
 import { getAvailableByItemType, getAvailablePiecesByItemType } from "./stock.service";
 
@@ -70,14 +71,28 @@ export async function saveParLevels(rawInput: SaveParLevelsInput, conn: DbOrTx =
     if (!location || !location.active) throw new NotFoundError("Location");
 
     const known = await tx
-      .select({ id: itemTypes.id })
+      .select({ id: itemTypes.id, name: itemTypes.name, unit: itemTypes.unitOfMeasure })
       .from(itemTypes)
       .where(inArray(itemTypes.id, input.rows.map((r) => r.itemTypeId)));
     if (known.length !== input.rows.length) throw new ValidationError("One of the items no longer exists. Reload the page and try again");
+    const itemById = new Map(known.map((k) => [k.id, k] as const));
+
+    // Whole numbers, except for an item counted in a measured unit (litre, mL, kg), which can hold parts.
+    const rows = input.rows.map((row) => {
+      const item = itemById.get(row.itemTypeId);
+      const decimals = acceptsDecimals(item?.unit);
+      const target = row.target === null ? null : roundQuantity(row.target);
+      const minimum = roundQuantity(row.minimum);
+      const problem =
+        (target !== null ? quantityProblem(target, decimals) : null) ?? quantityProblem(minimum, decimals, { allowZero: true });
+      if (problem) throw new ValidationError(`${item?.name ?? "Item"}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+      if (target !== null && minimum > target) throw new ValidationError(`${item?.name ?? "Item"}: the minimum cannot be higher than the target`);
+      return { ...row, target, minimum };
+    });
 
     let set = 0;
     let removed = 0;
-    for (const row of input.rows) {
+    for (const row of rows) {
       if (row.target === null) {
         const gone = await tx
           .delete(parLevels)
@@ -167,7 +182,7 @@ export async function suggestRequestFromTargets(locationId: string, conn: DbOrTx
                  (case when l.closed_at is null then greatest(coalesce(l.quantity_approved, 0) - l.quantity_dispatched, 0) else 0 end)
                  + greatest(l.quantity_dispatched - l.quantity_received, 0)
              end
-           )::int as on_the_way
+           )::double precision as on_the_way
     from consumables.stock_requests r
     join consumables.stock_request_lines l on l.request_id = r.id
     where r.requesting_location_id = ${locationId}
@@ -206,7 +221,7 @@ export async function suggestRequestFromTargets(locationId: string, conn: DbOrTx
         ...p,
         onHand,
         loosePieces: 0,
-        onTheWay: way,
+        onTheWay: roundQuantity(way),
         quantity: shortfallToTarget(p.target, onHand, way),
         belowMinimum: isBelowMinimum(onHand, p.minimum),
       };

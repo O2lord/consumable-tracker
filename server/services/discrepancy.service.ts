@@ -9,6 +9,8 @@ import { assertCanResolve, assertStatus, itemResolution } from "../domain/rules"
 import { transition } from "../domain/state-machine";
 import { isValidBatchCode, normalizeCode, parseSerial } from "../../lib/serial";
 import { pageInfo, type Paged } from "../../lib/pagination";
+import { acceptsDecimals, roundQuantity } from "../../lib/units";
+import { toDate } from "../../lib/format-date";
 import { resolveDiscrepancySchema, type ResolveDiscrepancyInput } from "../../types/transfers";
 import { syncRequestFromTransfers } from "./request-sync.service";
 
@@ -33,6 +35,8 @@ export interface OpenDiscrepancy {
   outstanding: number;
   /** True when dispatched, received and outstanding are loose pieces rather than the item's own unit. */
   inPieces: boolean;
+  /** True when the line is counted in a measured unit (litre, mL, kg), so it can be resolved in parts. */
+  acceptsParts: boolean;
 }
 
 interface ViewRow extends Record<string, unknown> {
@@ -41,7 +45,7 @@ interface ViewRow extends Record<string, unknown> {
   transfer_code: string;
   from_location_name: string;
   to_location_name: string;
-  receipt_closed_at: Date | null;
+  receipt_closed_at: Date | string | null;
   serial: string | null;
   batch_code: string;
   item_name: string;
@@ -55,24 +59,44 @@ export async function listOpenDiscrepancies(conn: DbOrTx = db()): Promise<OpenDi
   const rows = await conn.execute<ViewRow>(
     sql`select * from consumables.v_open_discrepancies order by receipt_closed_at, transfer_code, serial nulls last, batch_code`,
   );
+  return withUnits(Array.from(rows), conn);
+}
+
+/** One transfer's unresolved lines, serials first, with the exact serial or batch. Empty when nothing is open on it. */
+export async function listOpenDiscrepanciesForTransfer(transferCode: string, conn: DbOrTx = db()): Promise<OpenDiscrepancy[]> {
+  const rows = await conn.execute<ViewRow>(
+    sql`select * from consumables.v_open_discrepancies where transfer_code = ${transferCode} order by serial nulls last, batch_code`,
+  );
+  return withUnits(Array.from(rows), conn);
+}
+
+async function withUnits(rows: ViewRow[], conn: DbOrTx): Promise<OpenDiscrepancy[]> {
   // The view does not carry the unit, so look up which of these lines are counted in loose pieces.
   const ids = Array.from(rows).map((r) => r.transfer_item_id);
   const pieceIds = new Set<string>();
+  const partIds = new Set<string>();
   if (ids.length > 0) {
     const found = await conn
-      .select({ id: transferItems.id })
+      .select({ id: transferItems.id, inPieces: transferItems.inPieces, unit: itemTypes.unitOfMeasure })
       .from(transferItems)
-      .where(and(inArray(transferItems.id, ids), eq(transferItems.inPieces, true)));
-    for (const f of found) pieceIds.add(f.id);
+      .leftJoin(batches, eq(batches.id, transferItems.batchId))
+      .leftJoin(itemTypes, eq(itemTypes.id, batches.itemTypeId))
+      .where(inArray(transferItems.id, ids));
+    for (const f of found) {
+      if (f.inPieces) pieceIds.add(f.id);
+      else if (acceptsDecimals(f.unit)) partIds.add(f.id);
+    }
   }
   return Array.from(rows).map((r) => ({
     inPieces: pieceIds.has(r.transfer_item_id),
+    acceptsParts: partIds.has(r.transfer_item_id),
     transferItemId: r.transfer_item_id,
     transferId: r.transfer_id,
     transferCode: r.transfer_code,
     fromLocationName: r.from_location_name,
     toLocationName: r.to_location_name,
-    closedAt: r.receipt_closed_at,
+    // A raw query returns timestamps as text, so turn it into a Date here.
+    closedAt: toDate(r.receipt_closed_at),
     serial: r.serial,
     batchCode: r.batch_code,
     itemName: r.item_name,
@@ -82,10 +106,82 @@ export async function listOpenDiscrepancies(conn: DbOrTx = db()): Promise<OpenDi
   }));
 }
 
-export async function countOpenDiscrepancies(conn: DbOrTx = db()): Promise<number> {
-  const rows = await conn.execute<{ n: number }>(
-    sql`select count(*)::int as n from consumables.v_open_discrepancies`,
-  );
+/** One transfer with unresolved lines, for the list that opens into the transfer's own items. */
+export interface OpenDiscrepancyTransfer {
+  transferId: string;
+  transferCode: string;
+  fromLocationName: string;
+  toLocationName: string;
+  /** When the oldest of its receipts closed. */
+  oldestClosedAt: Date | null;
+  /** Every unresolved line on the transfer. */
+  items: number;
+  /** Of those, missing bottles (the rest are bulk lines counted short). */
+  bottles: number;
+  countShort: number;
+  /** How many lines match the search; every line when there is no search. */
+  matches: number;
+}
+
+interface TransferSummaryRow extends Record<string, unknown> {
+  transfer_id: string;
+  transfer_code: string;
+  from_location_name: string;
+  to_location_name: string;
+  oldest_closed_at: Date | string | null;
+  items: number;
+  bottles: number;
+  count_short: number;
+  matches: number;
+}
+
+/**
+ * A line matches a search when the text is part of its transfer code, either location, the serial, the batch or the
+ * item name, whatever the case. `%` and `_` typed by the person are matched literally.
+ */
+function searchMatch(text: string) {
+  const pattern = `%${text.trim().replace(/[\\%_]/g, "\\$&")}%`;
+  return sql`(transfer_code ilike ${pattern} or from_location_name ilike ${pattern} or to_location_name ilike ${pattern} or serial ilike ${pattern} or batch_code ilike ${pattern} or item_name ilike ${pattern})`;
+}
+
+/**
+ * Every transfer that still has unresolved lines, oldest first, one row each. With a search, each row also says how many
+ * of its lines match (the caller keeps the rows with at least one), while its other counts stay the whole transfer's.
+ */
+export async function listOpenDiscrepancyTransfers(args: { q?: string } = {}, conn: DbOrTx = db()): Promise<OpenDiscrepancyTransfer[]> {
+  const text = args.q?.trim();
+  const matches = text ? sql`(count(*) filter (where ${searchMatch(text)}))::int` : sql`count(*)::int`;
+  const rows = await conn.execute<TransferSummaryRow>(sql`
+    select transfer_id, transfer_code, from_location_name, to_location_name,
+           min(receipt_closed_at) as oldest_closed_at,
+           count(*)::int as items,
+           (count(*) filter (where serial is not null))::int as bottles,
+           (count(*) filter (where serial is null))::int as count_short,
+           ${matches} as matches
+    from consumables.v_open_discrepancies
+    group by transfer_id, transfer_code, from_location_name, to_location_name
+    order by min(receipt_closed_at), transfer_code
+  `);
+  return Array.from(rows).map((r) => ({
+    transferId: r.transfer_id,
+    transferCode: r.transfer_code,
+    fromLocationName: r.from_location_name,
+    toLocationName: r.to_location_name,
+    // A raw query returns timestamps as text (the driver leaves them for drizzle's column mapping), so turn it into a Date here.
+    oldestClosedAt: toDate(r.oldest_closed_at),
+    items: r.items,
+    bottles: r.bottles,
+    countShort: r.count_short,
+    matches: r.matches,
+  }));
+}
+
+/** How many lines are still unresolved. With a location, only transfers sent from it or to it. */
+export async function countOpenDiscrepancies(args: { locationId?: string } = {}, conn: DbOrTx = db()): Promise<number> {
+  const where = args.locationId
+    ? sql`where from_location_id = ${args.locationId}::uuid or to_location_id = ${args.locationId}::uuid`
+    : sql``;
+  const rows = await conn.execute<{ n: number }>(sql`select count(*)::int as n from consumables.v_open_discrepancies ${where}`);
   return rows[0]?.n ?? 0;
 }
 
@@ -138,7 +234,7 @@ export async function summarizeResolvedDiscrepancies(opts: ResolvedFilter = {}, 
     .select({
       type: events.type,
       n: sql<number>`count(*)::int`,
-      units: sql<number>`coalesce(sum(case when ${events.pieces} = 0 then ${events.quantity} else 0 end), 0)::int`,
+      units: sql<number>`coalesce(sum(case when ${events.pieces} = 0 then ${events.quantity} else 0 end), 0)::double precision`,
       pieces: sql<number>`coalesce(sum(${events.pieces}), 0)::int`,
     })
     .from(events)
@@ -313,9 +409,19 @@ export async function resolveDiscrepancy(
     if (!item) throw new NotFoundError("Discrepancy");
 
     const isSerial = item.unitId !== null;
-    const quantity = isSerial ? 1 : input.quantity;
-    const outstanding = item.quantityMissing - item.quantityFound - item.quantityWrittenOff;
-    const note = assertCanResolve({ quantity, outstanding, note: input.note });
+    // A quantity line of an item counted in a measured unit can be short by a part (0.2 litre), so it can be resolved in parts.
+    let allowDecimals = false;
+    if (!isSerial && item.batchId) {
+      const [unitRow] = await tx
+        .select({ unit: itemTypes.unitOfMeasure })
+        .from(batches)
+        .innerJoin(itemTypes, eq(itemTypes.id, batches.itemTypeId))
+        .where(eq(batches.id, item.batchId));
+      allowDecimals = !item.inPieces && acceptsDecimals(unitRow?.unit);
+    }
+    const quantity = isSerial ? 1 : roundQuantity(input.quantity);
+    const outstanding = roundQuantity(item.quantityMissing - item.quantityFound - item.quantityWrittenOff);
+    const note = assertCanResolve({ quantity, outstanding, note: input.note, allowDecimals });
 
     const now = new Date();
     // A bottle that turns up can be put back where it was found, which is not always where it was sent.
@@ -408,8 +514,8 @@ export async function resolveDiscrepancy(
       ]);
     }
 
-    const found = item.quantityFound + (input.resolution === "FOUND" ? quantity : 0);
-    const writtenOff = item.quantityWrittenOff + (input.resolution === "WRITTEN_OFF" ? quantity : 0);
+    const found = roundQuantity(item.quantityFound + (input.resolution === "FOUND" ? quantity : 0));
+    const writtenOff = roundQuantity(item.quantityWrittenOff + (input.resolution === "WRITTEN_OFF" ? quantity : 0));
     const resolution = itemResolution(found, writtenOff, item.quantityMissing);
     await tx
       .update(transferItems)

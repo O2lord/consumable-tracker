@@ -91,11 +91,13 @@ describe("receiving", () => {
     expect(() => assertUnitOnTransfer("t-2", "t-1", "CT1")).toThrow(WrongTransferError);
     expect(() => assertUnitOnTransfer(null, "t-1", "CT1")).toThrow(WrongTransferError);
   });
-  it("lets staff receive only at their own location, and supervisors anywhere", () => {
+  it("lets people receive only at the location they are working at, even supervisors", () => {
     expect(() => assertCanReceiveAt({ role: "DISTRIBUTOR", homeLocationId: "lab" }, "lab")).not.toThrow();
     expect(() => assertCanReceiveAt({ role: "DISTRIBUTOR", homeLocationId: "ward" }, "lab")).toThrow(PermissionDeniedError);
     expect(() => assertCanReceiveAt({ role: "DISTRIBUTOR", homeLocationId: null }, "lab")).toThrow(PermissionDeniedError);
-    expect(() => assertCanReceiveAt({ role: "SUPERVISOR", homeLocationId: null }, "lab")).not.toThrow();
+    expect(() => assertCanReceiveAt({ role: "SUPERVISOR", homeLocationId: null, workLocationId: "lab" }, "lab")).not.toThrow();
+    expect(() => assertCanReceiveAt({ role: "SUPERVISOR", homeLocationId: null, workLocationId: "store" }, "lab")).toThrow(PermissionDeniedError);
+    expect(() => assertCanReceiveAt({ role: "SUPERVISOR", homeLocationId: null }, "lab")).toThrow(PermissionDeniedError);
   });
 });
 

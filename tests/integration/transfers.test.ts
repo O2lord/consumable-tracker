@@ -58,7 +58,7 @@ async function fixtures(tx: Tx) {
     .returning();
   const [gloves] = await tx
     .insert(itemTypes)
-    .values({ code: `GLOVES-${tag}`, name: "Test gloves", category: "GENERAL", trackingMode: "QUANTITY", unitOfMeasure: "box" })
+    .values({ code: `GLOVES-${tag}`, name: "Test gloves", category: "LAB_SUPPLY", trackingMode: "QUANTITY", unitOfMeasure: "box" })
     .returning();
   return { store, lab, ward, keeper, distributor, wardStaff, supervisor, bottle, gloves };
 }

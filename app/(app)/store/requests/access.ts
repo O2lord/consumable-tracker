@@ -3,14 +3,13 @@ import { can, canWorkAtAnyLocation } from "@/server/auth/permissions";
 import { requireSession, type Session } from "@/server/auth/session";
 
 /**
- * Who may open the request pages: labs (create_request), the store (review_requests) and report
- * readers such as auditors (view_reports, read-only). Everyone else goes back to the dashboard.
+ * Who may open the request pages: anyone who may view requests. Labs (create_request) and the store (review_requests)
+ * hold it with their own permissions; report readers such as auditors hold it on its own (read-only). Everyone else goes
+ * back to the dashboard.
  */
 export async function requireRequestsAccess(): Promise<Session> {
   const session = await requireSession();
-  const allowed =
-    can(session.role, "create_request") || can(session.role, "review_requests") || can(session.role, "view_reports");
-  if (!allowed) redirect("/dashboard");
+  if (!can(session.role, "view_requests")) redirect("/dashboard");
   return session;
 }
 

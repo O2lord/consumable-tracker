@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseContainerList } from "../lib/containers";
+import { labIdsField } from "./admin";
 import { USAGE_REASON_CODES } from "../lib/usage-reasons";
 import {
   COLLECTOR_TYPES,
@@ -39,12 +40,30 @@ const patient = {
   patientType: z.enum(PATIENT_TYPES).optional(),
 };
 
+/**
+ * The patient's details for the issue register (docs/registers.md). Copied into issue_register_entries (name and phone
+ * encrypted) and never into the events ledger. Name, sex and age are required together; phone and location are not.
+ * The date of birth is never sent: age is computed by whoever reads it (the extension hook), as text.
+ */
+export const registerPatientSchema = z.object({
+  name: text(160).min(1, "Enter the patient's name"),
+  sex: text(20).min(1, "Enter the patient's sex"),
+  /** "12 days", "8 months" or "10 years". */
+  ageText: text(30).min(1, "Enter the patient's age"),
+  phone: text(30).optional(),
+  /** Ward and bed while the patient is admitted ("Male Medical Ward, Bed 1"). Blank means use the context. */
+  location: text(120).optional(),
+});
+export type RegisterPatientInput = z.infer<typeof registerPatientSchema>;
+
 /** Issue one bottle to a group of references. One scan links every reference in the group. */
 export const issueUnitSchema = z.object({
   serial: z.string().trim().min(1, "Scan the bottle"),
   references: z.array(referenceInputSchema).min(1, "Enter at least one reference").max(20),
   ...patient,
   ...collector,
+  /** When present, the issue register gets a row for this bottle. Without it no row is written. */
+  registerPatient: registerPatientSchema.optional(),
   locationId: z.uuid().optional(),
   override: override.optional(),
   /** Set by the Chrome extension endpoints: links are recorded with reference_source = 'extension'. */
@@ -58,12 +77,18 @@ export const returnUnitSchema = z.object({
   reasonCode: z.string().trim().toUpperCase().max(40).optional(),
   note: reasonNote,
   locationId: z.uuid().optional(),
+  // Collection register (only used when the outcome is USED, i.e. the bottle is collected). Blank or missing keeps
+  // the default: what the issue row held, or the bottle's container type for the specimen.
+  patientLocation: text(120).optional(),
+  patientPhone: text(30).optional(),
+  specimen: text(60).optional(),
 });
 export type ReturnUnitInput = z.infer<typeof returnUnitSchema>;
 
 export const returnQuantitySchema = z.object({
   batch: z.string().trim().min(1, "Enter the batch code"),
-  quantity: z.coerce.number().int("Enter a whole number").positive("Enter a whole number greater than zero"),
+  // Whole or part: the service checks the number against the item's unit.
+  quantity: z.coerce.number().positive("Enter an amount greater than zero"),
   outcome: z.enum(QUANTITY_RETURN_OUTCOMES),
   reasonCode: z.string().trim().toUpperCase().max(40).optional(),
   note: reasonNote,
@@ -81,7 +106,8 @@ export type VoidUnitInput = z.infer<typeof voidUnitSchema>;
 
 export const voidQuantitySchema = z.object({
   batch: z.string().trim().min(1, "Enter the batch code"),
-  quantity: z.coerce.number().int("Enter a whole number").positive("Enter a whole number greater than zero"),
+  // Whole or part: the service checks the number against the item's unit (decimals only for litre, mL, kg and the like).
+  quantity: z.coerce.number().positive("Enter an amount greater than zero"),
   reasonCode: z.string().trim().toUpperCase().min(1, "Choose a reason").max(40),
   note: reasonNote,
   locationId: z.uuid().optional(),
@@ -103,6 +129,7 @@ const containerType = z
 export const testInputSchema = z.object({
   code: testCode,
   name: z.string().trim().min(1, "Required").max(120),
+  labIds: labIdsField,
   requiredContainerType: z
     .string()
     .trim()
@@ -118,8 +145,6 @@ export const testInputSchema = z.object({
     .optional()
     .transform((value) => parseContainerList(value))
     .pipe(z.array(containerType).max(8, "At most 8 alternate containers")),
-  /** Ticked once the lab has confirmed the container and the alternates. Display only: it blocks nothing. */
-  containersConfirmed: z.boolean().default(false),
 });
 export type TestInput = z.infer<typeof testInputSchema>;
 
@@ -135,10 +160,10 @@ export type PolicyInput = z.infer<typeof policyInputSchema>;
 
 // --- standard consumption per test ---------------------------------------------
 
+// Whole or part: each service checks it against the item's unit (parts only for litre, mL, kg and the like).
 const itemQuantity = z.coerce
   .number()
-  .int("Enter a whole number")
-  .positive("Enter a whole number greater than zero")
+  .positive("Enter an amount greater than zero")
   .max(100000, "That quantity is too large");
 
 const itemLine = z.object({ itemTypeId: z.uuid(), quantity: itemQuantity });
@@ -168,8 +193,6 @@ function noRepeatedItems(
 export const testStandardItemsSchema = z.object({
   testId: z.uuid(),
   items: z.array(itemLine).max(30, "At most 30 items per test").superRefine(noRepeatedItems),
-  /** Ticked once the lab has confirmed the list. Display only: it blocks nothing. */
-  consumptionConfirmed: z.boolean().default(false),
 });
 export type TestStandardItemsInput = z.infer<typeof testStandardItemsSchema>;
 
@@ -220,7 +243,7 @@ const accountedLine = z
 const usageLine = z.object({
   itemTypeId: z.uuid(),
   /** Items counted in the item's own unit or in pieces need at least 1. A reagent counted in tests may be 0 when only accounted lines are entered. */
-  quantity: z.coerce.number().int("Enter a whole number").min(0, "Enter a whole number").max(100000, "That quantity is too large"),
+  quantity: z.coerce.number().min(0, "Enter an amount of zero or more").max(100000, "That quantity is too large"),
   accounted: z.array(accountedLine).max(8, "At most 8 reasons per item").default([]),
   finished: z.boolean().default(false),
   /** Reagents counted in tests only: the PK labels of the containers opened by this entry, in the order they were opened. */

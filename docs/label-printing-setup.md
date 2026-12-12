@@ -14,11 +14,9 @@ No software besides the printer's driver goes on the PC. Nothing in Chrome or th
 
 ## Printing labels
 
-1. Click **Open PDF** next to the labels. The PDF opens in a new tab. Check the labels.
-2. Open the system print window, **not** Chrome's own one:
-   - Mac: press ⌥⌘P.
-   - Windows: press Ctrl+Shift+P.
-   - Or press the print icon in the PDF, then click **Print using system dialogue** at the bottom of Chrome's window.
+1. Check the labels on the preview page, then click **Print**. The print window opens straight away, no PDF tab to open first.
+2. If Chrome's own print window opens, click **Print using system dialogue** at the bottom of it (Mac ⌥⌘P, Windows Ctrl+Shift+P)
+   so the `label 50x22` paper size from the printer settings is used.
 3. Check the printer is the Xprinter, the paper size is `label 50x22` (the `Consumable` preset sets this), and Portrait.
    Click **Print**.
 

@@ -56,18 +56,21 @@ export const COUNT_SHORT_REASONS = ["USED_NOT_RECORDED", "DAMAGED_OR_EXPIRED", "
 export const COUNT_SURPLUS_REASONS = ["RECEIPT_COUNTED_SHORT", "RETURNED_NOT_RECORDED", "OTHER"] as const;
 export type CountVarianceReason = (typeof COUNT_SHORT_REASONS)[number] | (typeof COUNT_SURPLUS_REASONS)[number];
 
-/** Suggestions for item_types.category (a free-text column, so admins may add their own). */
-export const ITEM_CATEGORY_SUGGESTIONS = [
-  "SAMPLE_CONTAINER",
-  "SURGICAL",
-  "GENERAL",
-  "PHLEBOTOMY",
-  "PPE",
-  "LAB_SUPPLY",
-  "LABELLING",
-  "REAGENT",
-  "BLOOD_BANK",
-] as const;
+/**
+ * What kind of consumable an item type is (item_types.category, a text column with a CHECK in SQL). It decides which
+ * fields the item type form shows: a sample container has a container type, a reagent is counted in containers and
+ * tests, a lab supply is everything else (needles, gloves, slides, blood bags). It is not used for reports or transfer
+ * rules; where an item may go is `allowed_service_roles`.
+ */
+export const ITEM_CATEGORIES = ["SAMPLE_CONTAINER", "REAGENT", "LAB_SUPPLY"] as const;
+export type ItemCategory = (typeof ITEM_CATEGORIES)[number];
+
+/** What the dropdown and the lists show for each category. */
+export const ITEM_CATEGORY_LABELS: Record<ItemCategory, string> = {
+  SAMPLE_CONTAINER: "Sample container",
+  REAGENT: "Reagent",
+  LAB_SUPPLY: "Lab supply",
+};
 
 /** Suggestions for item_types.container_type on sample containers. */
 export const CONTAINER_TYPE_SUGGESTIONS = [
@@ -157,9 +160,8 @@ export type ItemResolution = (typeof ITEM_RESOLUTIONS)[number];
 export const CONVERSION_DIRECTIONS = ["INPUT", "OUTPUT"] as const;
 export type ConversionDirection = (typeof CONVERSION_DIRECTIONS)[number];
 
-/** Bounds for conversion_recipes.input_amount, output_amount and shelf_life_days. */
+/** Upper bound for the amount taken and the amount made in one conversion. */
 export const CONVERSION_AMOUNT_MAX = 1_000_000;
-export const CONVERSION_SHELF_LIFE_MAX_DAYS = 3650;
 
 /** The person doing something. A session satisfies this, so services never import session code. */
 export interface Actor {

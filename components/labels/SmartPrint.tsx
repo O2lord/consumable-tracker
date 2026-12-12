@@ -8,8 +8,8 @@ import { printTsplUrls, useUsbMode, usbErrorMessage } from "./usb-print";
  * printed with the system print window. On a phone or tablet that can talk to the printer over USB it prints
  * straight to the printer instead. Only one of the two is ever shown, so there is never a second button.
  *
- * `pdfHref` and `tsplHref` are the same labels in the two formats. For several labels with a choice of which ones,
- * link to the preview page instead (/api/labels?...&format=preview), which does the same switch.
+ * `pdfHref` and `tsplHref` are the same labels in the two formats. Several labels work the same way: the PDF holds
+ * all of them, and the TSPL file prints all of them.
  */
 export function SmartPrint({
   pdfHref,

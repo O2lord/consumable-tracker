@@ -1,4 +1,5 @@
 import { RequestStatusError, ValidationError } from "./errors";
+import { formatQuantity, quantityProblem, roundQuantity } from "../../lib/units";
 import type { RequestStatus } from "./types";
 
 // Business rules for stock requests (a lab asks the store; the store approves, dispatches by transfer).
@@ -30,7 +31,7 @@ export function assertRequestStatus(current: RequestStatus, allowed: readonly Re
 /** What is still to be sent on a line. Zero once the line is closed or was never approved. */
 export function openBalance(line: Pick<LineFacts, "quantityApproved" | "quantityDispatched" | "closedAt">): number {
   if (line.closedAt || line.quantityApproved === null) return 0;
-  return Math.max(line.quantityApproved - line.quantityDispatched, 0);
+  return Math.max(roundQuantity(line.quantityApproved - line.quantityDispatched), 0);
 }
 
 /**
@@ -64,7 +65,7 @@ export function assertWithinRequestBalance(args: {
   if (adding > open) {
     const unit = line.inPieces ? " pieces" : "";
     throw new ValidationError(
-      `Request ${requestCode} has only ${open}${unit} of ${itemName} left to send, but this transfer has ${adding}${unit}`,
+      `Request ${requestCode} has only ${formatQuantity(open)}${unit} of ${itemName} left to send, but this transfer has ${formatQuantity(adding)}${unit}`,
     );
   }
 }
@@ -91,17 +92,18 @@ export interface ApprovalLine {
   itemName: string;
   quantityRequested: number;
   quantityApproved: number;
+  /** True for an item counted in a measured unit (litre, mL, kg), which can be approved in parts. */
+  allowDecimals?: boolean;
 }
 
 /** Approved can be less than requested (or 0 to decline a line) but never more, and not everything can be 0. */
 export function assertApprovalValid(lines: readonly ApprovalLine[]): void {
   for (const l of lines) {
-    if (!Number.isInteger(l.quantityApproved) || l.quantityApproved < 0) {
-      throw new ValidationError(`${l.itemName}: enter a whole number, zero or more`);
-    }
+    const problem = quantityProblem(l.quantityApproved, l.allowDecimals, { allowZero: true });
+    if (problem) throw new ValidationError(`${l.itemName}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
     if (l.quantityApproved > l.quantityRequested) {
       throw new ValidationError(
-        `${l.itemName}: you cannot approve more than the ${l.quantityRequested} that was requested`,
+        `${l.itemName}: you cannot approve more than the ${formatQuantity(l.quantityRequested)} that was requested`,
       );
     }
   }

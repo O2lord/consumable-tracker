@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { canWorkAtAnyLocation } from "@/server/auth/permissions";
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { listActiveItemTypes, listActiveLocations } from "@/server/services/catalog.service";
+import { inLabScope, labScope } from "@/lib/lab-scope";
 import { suggestRequestFromTargets } from "@/server/services/par-level.service";
 import { LocationSwitcher } from "@/components/forms/LocationSwitcher";
 import { PackEquivalent } from "@/components/ui/PackEquivalent";
@@ -23,7 +25,7 @@ export default async function NewRequestPage({
   if (!privileged && !session.homeLocationId) {
     return (
       <div className="flex flex-col gap-3">
-        <h1 className="text-xl font-semibold">New stock request</h1>
+        <h1 className="sr-only">New stock request</h1>
         <p className="text-sm text-zinc-500">Your account has no location yet. Ask an admin to set one.</p>
       </div>
     );
@@ -35,7 +37,7 @@ export default async function NewRequestPage({
   const requestingOptions = privileged
     ? locations.filter((l) => l.type !== "STORE").map((l) => ({ id: l.id, name: l.name }))
     : undefined;
-  const items = itemTypes.map((i) => ({ id: i.id, name: i.name, unit: i.unitOfMeasure, packSize: i.packSize, packSizeConfirmed: i.packSizeConfirmed }));
+  const toItem = (i: (typeof itemTypes)[number]) => ({ id: i.id, name: i.name, unit: i.unitOfMeasure, packSize: i.packSize });
 
   // Who is asking: a lab always for its own location; supervisors and admins for the one they chose.
   const askingId = privileged ? (requestingOptions?.find((l) => l.id === sp.location)?.id ?? "") : (session.homeLocationId ?? "");
@@ -43,16 +45,26 @@ export default async function NewRequestPage({
   const suggestions = suggesting ? await suggestRequestFromTargets(askingId) : [];
   const suggestHref = `/store/requests/new?${privileged ? `location=${askingId}&` : ""}suggest=1`;
 
+  // A lab asking sees its own items (those with no lab yet stay). Anything suggested from its target stock is kept in the
+  // list even if it belongs elsewhere, so a suggested line never loses its name. Other locations see every item.
+  const scope = labScope(locations.find((l) => l.id === askingId));
+  const items = inLabScope(itemTypes, scope).map(toItem);
+  for (const s of suggestions) {
+    if (!items.some((i) => i.id === s.itemTypeId)) {
+      const extra = itemTypes.find((i) => i.id === s.itemTypeId);
+      if (extra) items.push(toItem(extra));
+    }
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <div>
         <p className="text-sm">
-          <Link href="/store/requests" className="underline">
+          <Link href="/store/transfers?tab=requests" className="underline">
             Stock requests
           </Link>
         </p>
-        <h1 className="text-xl font-semibold">New stock request</h1>
-        <p className="mt-1 text-sm text-zinc-500">Choose the store and what you need. You can check and edit it before sending.</p>
+        <h1 className="sr-only">New stock request</h1>
       </div>
 
       {privileged && requestingOptions ? (
@@ -102,15 +114,15 @@ export default async function NewRequestPage({
                         <td className={tdClass}>
                           {s.itemName} {s.belowMinimum ? <Tag tone="bad">Low</Tag> : null}
                         </td>
-                        <td className={tdClass}>{s.target}</td>
+                        <td className={tdClass}>{formatQuantity(s.target)}</td>
                         <td className={tdClass}>
-                          {s.onHand}
+                          {formatQuantity(s.onHand)}
                           {s.loosePieces > 0 ? ` + ${s.loosePieces.toLocaleString("en-GB")} ${s.loosePieces === 1 ? "piece" : "pieces"}` : ""}
                         </td>
-                        <td className={tdClass}>{s.onTheWay}</td>
+                        <td className={tdClass}>{formatQuantity(s.onTheWay)}</td>
                         <td className={tdClass}>
-                          {s.quantity}
-                          <PackEquivalent quantity={s.quantity} unit={s.unit} packSize={s.packSize} confirmed={s.packSizeConfirmed} />
+                          {formatQuantity(s.quantity)}
+                          <PackEquivalent quantity={s.quantity} unit={s.unit} packSize={s.packSize} />
                         </td>
                       </tr>
                     ))}

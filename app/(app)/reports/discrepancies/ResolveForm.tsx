@@ -6,6 +6,7 @@ import { ScanField } from "@/components/scanner/ScanField";
 import { Select } from "@/components/ui/Dropdown";
 import { Field } from "@/components/ui/Field";
 import { inputClass } from "@/components/ui/styles";
+import { formatQuantity } from "@/lib/units";
 import { resolveDiscrepancyAction } from "./actions";
 
 interface Props {
@@ -15,6 +16,8 @@ interface Props {
   outstanding: number;
   /** The outstanding quantity is loose pieces, so "how many" is a number of pieces. */
   inPieces?: boolean;
+  /** The line is counted in a measured unit (litre, mL, kg), so part of it can be resolved. */
+  acceptsParts?: boolean;
   /** Where the transfer was going: a found unit goes back in stock here unless another place is chosen. */
   destinationName: string;
   /** Every other active location a found unit could turn up in. */
@@ -22,7 +25,7 @@ interface Props {
 }
 
 /** The resolve step inside the Trace pop-up: outcome, where it was found, how many (bulk), and a reason. */
-export function ResolveForm({ transferItemId, isSerial, outstanding, inPieces = false, destinationName, otherLocations }: Props) {
+export function ResolveForm({ transferItemId, isSerial, outstanding, inPieces = false, acceptsParts = false, destinationName, otherLocations }: Props) {
   const [outcome, setOutcome] = useState("");
 
   return (
@@ -50,7 +53,7 @@ export function ResolveForm({ transferItemId, isSerial, outstanding, inPieces = 
       </Field>
 
       {outcome === "FOUND" ? (
-        <Field label="Where was it found?" hint="It goes back in stock at this location.">
+        <Field label="Where was it found?" tip="It goes back in stock at this location.">
           <Select
             name="foundLocationId"
             ariaLabel="Where was it found?"
@@ -76,14 +79,15 @@ export function ResolveForm({ transferItemId, isSerial, outstanding, inPieces = 
       {isSerial ? null : (
         <Field
           label={inPieces ? "How many pieces?" : "How many?"}
-          hint={`${outstanding.toLocaleString("en-GB")}${inPieces ? " pieces" : ""} outstanding. You can resolve part of it now.`}
+          hint={`${formatQuantity(outstanding)}${inPieces ? " pieces" : ""} outstanding. You can resolve part of it now.`}
         >
           <input
             name="quantity"
             type="number"
-            min={1}
+            min={acceptsParts ? 0 : 1}
             max={outstanding}
-            step={1}
+            step={acceptsParts ? "any" : 1}
+            inputMode={acceptsParts ? "decimal" : "numeric"}
             defaultValue={outstanding}
             required
             className={`${inputClass} w-32`}
@@ -91,7 +95,7 @@ export function ResolveForm({ transferItemId, isSerial, outstanding, inPieces = 
         </Field>
       )}
 
-      <Field label="Reason" hint="Kept in the record with your name.">
+      <Field label="Reason" tip="Kept in the record with your name.">
         <input name="note" required minLength={3} maxLength={500} placeholder="For example: found on the shelf in store" className={inputClass} />
       </Field>
     </ActionForm>

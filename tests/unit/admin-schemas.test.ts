@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  forgotPasswordSchema,
   itemTypeInputSchema,
   locationInputSchema,
   passwordResetSchema,
+  resetWithTokenSchema,
   roleDeleteSchema,
   roleInputSchema,
   roleUpdateSchema,
   setActiveSchema,
   userCreateSchema,
+  userUpdateSchema,
   voidReasonInputSchema,
 } from "@/types/admin";
 import { testInputSchema, testUpdateSchema } from "@/types/issue";
@@ -32,10 +35,20 @@ describe("admin schemas", () => {
     expect(r.category).toBe("SAMPLE_CONTAINER");
   });
 
+  it("accepts only the three item categories (sample container, reagent, lab supply)", () => {
+    const base = { code: "X1", name: "Thing", trackingMode: "QUANTITY" } as const;
+    for (const category of ["SAMPLE_CONTAINER", "REAGENT", "LAB_SUPPLY", "lab_supply"]) {
+      expect(itemTypeInputSchema.safeParse({ ...base, category }).success).toBe(true);
+    }
+    for (const category of ["GENERAL", "PHLEBOTOMY", "BLOOD_BANK", "PPE", "SURGICAL", ""]) {
+      expect(itemTypeInputSchema.safeParse({ ...base, category }).success).toBe(false);
+    }
+  });
+
   it("coerces the reorder level typed in a form", () => {
-    const r = itemTypeInputSchema.parse({ code: "GLV", name: "Gloves", category: "GENERAL", trackingMode: "QUANTITY", reorderLevel: "250" });
+    const r = itemTypeInputSchema.parse({ code: "GLV", name: "Gloves", category: "LAB_SUPPLY", trackingMode: "QUANTITY", reorderLevel: "250" });
     expect(r.reorderLevel).toBe(250);
-    expect(itemTypeInputSchema.safeParse({ code: "GLV", name: "G", category: "GENERAL", trackingMode: "QUANTITY", reorderLevel: "-1" }).success).toBe(false);
+    expect(itemTypeInputSchema.safeParse({ code: "GLV", name: "G", category: "LAB_SUPPLY", trackingMode: "QUANTITY", reorderLevel: "-1" }).success).toBe(false);
   });
 
   it("leaves cold storage off unless it is ticked (C9, display only)", () => {
@@ -45,26 +58,54 @@ describe("admin schemas", () => {
   });
 
   it("leaves bench supply off unless it is ticked (a shared supply, never listed per test or patient)", () => {
-    const base = { code: "COTTON", name: "Cotton wool 500g", category: "PHLEBOTOMY", trackingMode: "QUANTITY" } as const;
+    const base = { code: "COTTON", name: "Cotton wool 500g", category: "LAB_SUPPLY", trackingMode: "QUANTITY" } as const;
     expect(itemTypeInputSchema.parse(base).benchSupply).toBe(false);
     expect(itemTypeInputSchema.parse({ ...base, benchSupply: true }).benchSupply).toBe(true);
   });
 
-  it("starts a test's container mapping as unconfirmed, and carries the tick when the lab confirms it (C4)", () => {
+  it("upper-cases a test's required container and reads its alternates as a list (C4)", () => {
     const base = { code: "lft", name: "Liver Function Test", requiredContainerType: "plain", alternateContainerTypes: "gel" };
     const created = testInputSchema.parse(base);
-    expect(created.containersConfirmed).toBe(false);
     expect(created.requiredContainerType).toBe("PLAIN");
     expect(created.alternateContainerTypes).toEqual(["GEL"]);
-    expect(testInputSchema.parse({ ...base, containersConfirmed: true }).containersConfirmed).toBe(true);
-    expect(testUpdateSchema.parse({ id: uuid, name: "LFT", alternateContainerTypes: "", containersConfirmed: true }).containersConfirmed).toBe(true);
+    expect(testUpdateSchema.parse({ id: uuid, name: "LFT", alternateContainerTypes: "" }).alternateContainerTypes).toEqual([]);
   });
 
-  it("normalises staff IDs and enforces password length", () => {
-    const ok = userCreateSchema.parse({ staffId: " uath/stf/001 ", name: "A", role: "STORE_KEEPER", password: "12345678" });
+  it("normalises staff IDs and the email, and takes no typed password", () => {
+    const ok = userCreateSchema.parse({ staffId: " uath/stf/001 ", name: "A", email: "  Ada@Example.COM ", role: "STORE_KEEPER" });
     expect(ok.staffId).toBe("UATH/STF/001");
-    expect(userCreateSchema.safeParse({ staffId: "X1", name: "A", role: "ADMIN", password: "short" }).success).toBe(false);
-    expect(userCreateSchema.safeParse({ staffId: "X1", name: "A", role: "not a role!", password: "12345678" }).success).toBe(false);
+    expect(ok.email).toBe("ada@example.com");
+    expect("password" in ok).toBe(false);
+    expect(userCreateSchema.safeParse({ staffId: "X1", name: "A", email: "a@b.co", role: "not a role!" }).success).toBe(false);
+  });
+
+  it("requires a valid email when creating an account", () => {
+    const base = { staffId: "X1", name: "A", role: "ADMIN" };
+    expect(userCreateSchema.safeParse(base).success).toBe(false);
+    expect(userCreateSchema.safeParse({ ...base, email: "not-an-email" }).success).toBe(false);
+    expect(userCreateSchema.safeParse({ ...base, email: "a@b" }).success).toBe(false);
+    expect(userCreateSchema.safeParse({ ...base, email: "a@b.co" }).success).toBe(true);
+  });
+
+  it("lets an account made before email existed be edited without one", () => {
+    const base = { id: uuid, name: "A", role: "ADMIN" };
+    expect(userUpdateSchema.safeParse(base).success).toBe(true);
+    expect(userUpdateSchema.safeParse({ ...base, email: "nope" }).success).toBe(false);
+    expect(userUpdateSchema.parse({ ...base, email: "A@B.CO" }).email).toBe("a@b.co");
+  });
+
+  it("asks only for a staff ID on Forgot password", () => {
+    expect(forgotPasswordSchema.safeParse({ staffId: "  1234 " }).success).toBe(true);
+    expect(forgotPasswordSchema.parse({ staffId: "  1234 " }).staffId).toBe("1234");
+    expect(forgotPasswordSchema.safeParse({ staffId: "   " }).success).toBe(false);
+  });
+
+  it("needs a matching, long enough password to use a reset link", () => {
+    const token = "t".repeat(43);
+    expect(resetWithTokenSchema.safeParse({ token, password: "12345678", confirm: "12345678" }).success).toBe(true);
+    expect(resetWithTokenSchema.safeParse({ token, password: "12345678", confirm: "12345679" }).success).toBe(false);
+    expect(resetWithTokenSchema.safeParse({ token, password: "short", confirm: "short" }).success).toBe(false);
+    expect(resetWithTokenSchema.safeParse({ token: "abc", password: "12345678", confirm: "12345678" }).success).toBe(false);
   });
 
   it("validates void reason codes", () => {

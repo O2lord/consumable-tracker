@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { requirePermission } from "@/server/auth/session";
 import {
   addCartonToDraft,
+  addUnitsToTransfer,
   addUnitToTransfer,
   addWholePackToDraft,
   cancelTransfer,
@@ -13,9 +14,11 @@ import {
   removeCartonFromDraft,
   removeAllTransferItems,
   removeTransferItem,
+  removeTransferItemBySerial,
   removeWholePackFromDraft,
   setBatchQuantity,
 } from "@/server/services/transfer.service";
+import { DomainError } from "@/server/domain/errors";
 import { toFormError } from "@/server/actions/form-result";
 import { toScanError } from "@/server/actions/scan-result";
 import { formDataToObject } from "@/lib/form";
@@ -24,7 +27,8 @@ import { partLetter } from "@/lib/part-letter";
 import { describeHolding, isPackUnit } from "@/lib/pack-size";
 import type { FormState } from "@/components/forms/form-state";
 import type { ScanOutcome } from "@/components/scanner/ScanFeedback";
-import type { DispatchBatchInfo, DispatchScanResult } from "@/types/dispatch-scan";
+import type { BottleBatchResponse, BottleScan, DispatchBatchInfo, DispatchScanResult } from "@/types/dispatch-scan";
+import { MAX_BOTTLES_PER_CALL } from "@/types/dispatch-scan";
 
 const refresh = (code: string) => revalidatePath(`/store/transfers/${code}`);
 
@@ -195,6 +199,44 @@ export async function scanDispatchAction(
   }
 }
 
+/**
+ * Bottles scanned on the dispatch screen, sent in a group. The screen has already answered each scan; this puts them
+ * on the draft in one transaction and says what happened to each. It does NOT re-render the page (the screen asks for
+ * fresh numbers once, when scanning pauses), so the call comes back as soon as the database work is done.
+ * Sending the same group again is safe: a bottle already on the draft comes back as a duplicate.
+ */
+export async function scanBottlesAction(transferId: string, scans: BottleScan[]): Promise<BottleBatchResponse> {
+  await requirePermission("dispatch");
+  if (scans.length === 0) return { ok: true, results: [], batchCounts: {}, serialCount: 0 };
+  if (scans.length > MAX_BOTTLES_PER_CALL) {
+    return { ok: false, message: `Send at most ${MAX_BOTTLES_PER_CALL} bottles at a time`, retry: false };
+  }
+  try {
+    const r = await addUnitsToTransfer(
+      transferId,
+      scans.map((s) => ({ serial: s.serial, expectedBatchCode: s.batch, expectedPackCode: s.pack })),
+    );
+    return {
+      ok: true,
+      results: scans.map((s, i) => {
+        const o = r.outcomes[i];
+        if (o.status === "error") return { id: s.id, kind: "error" as const, message: o.message };
+        if (o.status === "duplicate") {
+          return { id: s.id, kind: "duplicate" as const, message: `${o.serial} is already on this transfer` };
+        }
+        return { id: s.id, kind: "ok" as const, message: `Added ${o.serial}, ${o.itemName}` };
+      }),
+      batchCounts: r.batchCounts,
+      serialCount: r.counts.serialCount,
+    };
+  } catch (err) {
+    // A rule the whole call broke (the draft is no longer open, say) will not pass by itself; anything else might.
+    if (err instanceof DomainError) return { ok: false, message: err.message, retry: false };
+    console.error(err);
+    return { ok: false, message: "Could not reach the database. The scans are kept and will be sent again", retry: true };
+  }
+}
+
 /** "Send whole pack" for the pack that was just scanned: puts it on the draft as one whole pack, without another scan. */
 export async function sendWholePackAction(transferId: string, code: string, packCode: string): Promise<DispatchScanResult> {
   await requirePermission("dispatch");
@@ -227,6 +269,10 @@ export async function undoItemAction(transferId: string, code: string, itemId: s
     } else if (itemId.startsWith("pack:")) {
       await removeWholePackFromDraft(transferId, itemId.slice("pack:".length));
       message = "Pack removed from the draft";
+    } else if (itemId.startsWith("serial:")) {
+      // A bottle scanned in a group: the screen knows its label, not the line the server made for it.
+      const counts = await removeTransferItemBySerial(transferId, itemId.slice("serial:".length));
+      message = `Removed. ${counts.serialCount} bottles on the draft`;
     } else {
       const counts = await removeTransferItem(transferId, itemId);
       message = `Removed. ${counts.serialCount} bottles on the draft`;
@@ -251,7 +297,8 @@ export async function setQuantityAction(_prev: FormState, formData: FormData): P
   // The pack label that was scanned, if any. Only used for pieces: it lowers that pack's pieces remaining.
   const pack = String(raw.pack ?? "").trim();
   if (!batch) return { error: "Scan or type the batch code from the box label" };
-  if (!Number.isInteger(quantity) || quantity <= 0) return { error: "Enter a whole number greater than zero" };
+  // Only the basics here; whether a part number is allowed depends on the item's unit, which the service checks.
+  if (!Number.isFinite(quantity) || quantity <= 0) return { error: "Enter an amount greater than zero" };
   try {
     const r = await setBatchQuantity(transferId, batch, quantity, undefined, { inPieces, packCode: pack || null });
     refresh(code);
@@ -272,6 +319,23 @@ export async function removeItemAction(_prev: FormState, formData: FormData): Pr
   const code = String(raw.code ?? "");
   try {
     await removeTransferItem(String(raw.transferId ?? ""), String(raw.itemId ?? ""));
+    refresh(code);
+    return { message: "Removed" };
+  } catch (err) {
+    return toFormError(err);
+  }
+}
+
+/** Takes a whole carton or a whole pack of bottles off the draft (its bottles are released together). */
+export async function removeContainerAction(_prev: FormState, formData: FormData): Promise<FormState> {
+  await requirePermission("dispatch");
+  const raw = formDataToObject(formData);
+  const code = String(raw.code ?? "");
+  const transferId = String(raw.transferId ?? "");
+  const containerCode = String(raw.containerCode ?? "");
+  try {
+    if (String(raw.kind ?? "") === "carton") await removeCartonFromDraft(transferId, containerCode);
+    else await removeWholePackFromDraft(transferId, containerCode);
     refresh(code);
     return { message: "Removed" };
   } catch (err) {
@@ -321,7 +385,7 @@ export async function confirmTransferAction(_prev: FormState, formData: FormData
 }
 
 export async function cancelTransferAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  await requirePermission("dispatch");
+  await requirePermission("cancel_transfer");
   const raw = formDataToObject(formData);
   try {
     await cancelTransfer(String(raw.transferId ?? ""));

@@ -76,7 +76,7 @@ async function fixtures(tx: Tx) {
     .values({
       code: `GLOVES-${tag}`,
       name: "Test gloves",
-      category: "GENERAL",
+      category: "LAB_SUPPLY",
       trackingMode: "QUANTITY",
       unitOfMeasure: "box",
     })

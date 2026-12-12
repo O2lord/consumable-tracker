@@ -1,9 +1,11 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { eq, inArray } from "drizzle-orm";
 import { requirePermission } from "@/server/auth/session";
-import { stockIn } from "@/server/services/stock-in.service";
+import { stockIn, stockInSplit } from "@/server/services/stock-in.service";
 import { db } from "@/server/db/client";
+import { itemTypes, locations } from "@/server/db/schema";
 import { listActiveItemTypes } from "@/server/services/catalog.service";
 import { createDelivery } from "@/server/services/delivery.service";
 import { toFormError } from "@/server/actions/form-result";
@@ -79,18 +81,37 @@ export async function stockInManyAction(_prev: FormState, formData: FormData): P
   }
 
   let deliveryCode: string;
+  const startedAt = Date.now();
   try {
     deliveryCode = await db().transaction(async (tx) => {
+      console.info(`[stock-in] delivery: transaction opened +${Date.now() - startedAt}ms`);
       const delivery = await createDelivery(
         { supplier: supplier || null, reference: reference || null, locationId: inputs[0].locationId, userId: session.userId },
         tx,
       );
+      console.info(`[stock-in] delivery: createDelivery +${Date.now() - startedAt}ms`);
+      // Read the items and the store once for the whole delivery (fresh, inside this transaction) instead of once per line.
+      const [itemRows, [location]] = await Promise.all([
+        tx.select().from(itemTypes).where(inArray(itemTypes.id, ids)),
+        tx.select().from(locations).where(eq(locations.id, inputs[0].locationId)),
+      ]);
+      console.info(`[stock-in] delivery: preloaded items and store +${Date.now() - startedAt}ms`);
       for (const input of inputs) {
-        await stockIn(input, session.userId, tx, { source: "MANUAL", deliveryId: delivery.id });
+        // A line with more labels than one batch may hold is split into several batches under this delivery.
+        await stockInSplit(
+          input,
+          session.userId,
+          tx,
+          { source: "MANUAL", deliveryId: delivery.id },
+          { itemType: itemRows.find((r) => r.id === input.itemTypeId), location },
+        );
       }
+      console.info(`[stock-in] delivery: all ${inputs.length} lines written, committing +${Date.now() - startedAt}ms`);
       return delivery.code;
     });
+    console.info(`[stock-in] delivery: committed, total ${Date.now() - startedAt}ms`);
   } catch (err) {
+    console.info(`[stock-in] delivery: failed after ${Date.now() - startedAt}ms`);
     return toFormError(err);
   }
   // redirect() works by throwing, so it must stay outside the try block.

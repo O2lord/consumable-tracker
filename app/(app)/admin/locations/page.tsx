@@ -1,4 +1,5 @@
-import { requirePermission } from "@/server/auth/session";
+import { requireAnyPermission } from "@/server/auth/session";
+import { can } from "@/server/auth/permissions";
 import { listLocations } from "@/server/services/catalog.service";
 import { EXTERNAL_SYSTEMS, LOCATION_TYPES, SERVICE_ROLES } from "@/server/domain/types";
 import { ActionForm } from "@/components/forms/ActionForm";
@@ -13,47 +14,42 @@ export const metadata = { title: "Locations" };
 type LocationRow = Awaited<ReturnType<typeof listLocations>>[number];
 
 export default async function LocationsPage() {
-  await requirePermission("manage_locations");
+  const session = await requireAnyPermission("view_locations", "manage_locations");
+  // view_locations lists the locations read-only; adding, editing and switching off need manage_locations.
+  const mayManage = can(session.role, "manage_locations");
   const rows = await listLocations();
+  const heading = <h1 className="sr-only">Locations</h1>;
 
   return (
     <div className="flex flex-col gap-6">
-      <FormDialog
-        buttonLabel="Add location"
-        title="Add a location"
-        header={
-          <>
-            <h1 className="text-[22px] font-bold tracking-tight">Locations</h1>
-            <p className="mt-1 text-sm text-zinc-500">
-              Stores, labs, wards and theatres: anywhere stock is held. Stock can only be received into a STORE.
-            </p>
-          </>
-        }
-      >
+      {!mayManage ? heading : null}
+      {mayManage ? (
+      <FormDialog buttonLabel="Add location" title="Add a location" header={heading}>
         <ActionForm action={createLocationAction} submitLabel="Add location">
           <LocationFields />
         </ActionForm>
       </FormDialog>
+      ) : null}
 
       <section className="overflow-x-auto rounded-xl border border-line bg-surface px-2 py-1">
         <table className={tableClass}>
           <thead>
             <tr>
-              <th className={thClass}>Code</th>
               <th className={thClass}>Name</th>
+              <th className={thClass}>Code</th>
               <th className={thClass}>Type</th>
               <th className={thClass}>Service role</th>
               <th className={thClass}>EMR mapping</th>
               <th className={thClass}>Reuse unused</th>
               <th className={thClass}>Status</th>
-              <th className={thClass}>Actions</th>
+              {mayManage ? <th className={thClass}>Actions</th> : null}
             </tr>
           </thead>
           <tbody>
             {rows.map((row) => (
               <tr key={row.id}>
-                <td className={tdClass}>{row.code}</td>
                 <td className={tdClass}>{row.name}</td>
+                <td className={tdClass}>{row.code}</td>
                 <td className={tdClass}>{row.type}</td>
                 <td className={tdClass}>{row.serviceRole ?? "-"}</td>
                 <td className={tdClass}>
@@ -61,6 +57,7 @@ export default async function LocationsPage() {
                 </td>
                 <td className={tdClass}>{row.allowUnusedReuse ? "Yes" : "No"}</td>
                 <td className={tdClass}>{row.active ? "Active" : "Inactive"}</td>
+                {mayManage ? (
                 <td className={tdClass}>
                   <div className="flex flex-wrap items-center gap-2">
                     <RowFormDialog buttonLabel="Edit" title={`Edit ${row.code}`}>
@@ -79,11 +76,12 @@ export default async function LocationsPage() {
                     </ActionForm>
                   </div>
                 </td>
+                ) : null}
               </tr>
             ))}
             {rows.length === 0 ? (
               <tr>
-                <td className={tdClass} colSpan={8}>
+                <td className={tdClass} colSpan={mayManage ? 8 : 7}>
                   No locations yet. Add a main store first.
                 </td>
               </tr>
@@ -107,9 +105,12 @@ function EditForm({ row }: { row: LocationRow }) {
 function LocationFields({ row }: { row?: LocationRow }) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <Field label="Name">
+        <input name="name" required defaultValue={row?.name} className={inputClass} />
+      </Field>
       <Field
         label="Code"
-        hint={row ? "Permanent, cannot be changed" : "Short and permanent, for example MAIN-STORE or EPU-LAB"}
+        tip={row ? "Permanent, cannot be changed" : "Short and permanent, for example MAIN-STORE or EPU-LAB"}
       >
         {row ? (
           <input value={row.code} disabled readOnly className={`${inputClass} opacity-70`} />
@@ -117,15 +118,12 @@ function LocationFields({ row }: { row?: LocationRow }) {
           <input name="code" required className={inputClass} autoCapitalize="characters" />
         )}
       </Field>
-      <Field label="Name">
-        <input name="name" required defaultValue={row?.name} className={inputClass} />
-      </Field>
-      <Field label="Type" hint="The physical kind of place">
+      <Field label="Type" tip="The physical kind of place">
         <Select name="type" required options={LOCATION_TYPES} defaultValue={row?.type ?? "STORE"} />
       </Field>
       <Field
         label="Service role (optional)"
-        hint="What it does for stock. Collection points hand items to patients; benches and the blood bank use them in the lab. Blank means no restriction."
+        tip="What it does for stock. Collection points hand items to patients; benches and the blood bank use them in the lab. Blank means no restriction."
       >
         <Select name="serviceRole" options={SERVICE_ROLES} defaultValue={row?.serviceRole ?? ""} emptyLabel="None" />
       </Field>
@@ -133,7 +131,7 @@ function LocationFields({ row }: { row?: LocationRow }) {
         <Select name="externalSystem" options={EXTERNAL_SYSTEMS} defaultValue={row?.externalSystem ?? ""} emptyLabel="None" />
       </Field>
       <div className="sm:col-span-2">
-        <Field label="EMR id (optional)" hint="The matching lab destination or ward in the EMR">
+        <Field label="EMR id (optional)" tip="The matching lab destination or ward in the EMR">
           <input name="externalId" defaultValue={row?.externalId ?? ""} className={inputClass} />
         </Field>
       </div>

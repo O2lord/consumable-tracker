@@ -89,7 +89,7 @@ All tables use `id` (UUID) primary keys and `created_at`/`updated_at` unless not
 |---|---|---|
 | `users` | Staff accounts | `staff_id` (unique), `name`, `role`, `home_location_id`, `active` (keyed to `auth.users.id`; Supabase Auth holds passwords) |
 | `locations` | Main store, labs, wards, theatres, any holder of stock | `code`, `name`, `type` (`STORE`/`LAB`/`WARD`/`THEATRE`/`OTHER`), `external_system` (`LAB_DESTINATION`/`WARD`/null), `external_id` (the EMR record this maps to), `allow_unused_reuse` (bool, default true), `service_role` (`STORE`/`COLLECTION_POINT`/`BENCH`/`BLOOD_BANK`/null; what the place does for stock, null means unrestricted), `active` |
-| `item_types` | Kinds of consumable | `code`, `name`, `category` (e.g. `SAMPLE_CONTAINER`, `SURGICAL`, `GENERAL`), `tracking_mode` (`SERIAL`/`QUANTITY`), `container_type` (for sample containers, e.g. EDTA, plain, fluoride, formalin), `unit_of_measure`, `reorder_level`, `allowed_service_roles` (`text[]`, null means it may go anywhere), `pack_size` (integer, default 1; information only, the ledger never converts), `pack_size_confirmed` (bool, false until the lab corrects the placeholder), `cold_storage` (bool, default false; display only: shows a "Keep cold" tag on the item types, stock, transfer and receive screens, blocks nothing) |
+| `item_types` | Kinds of consumable | `code`, `name`, `category` (one of `SAMPLE_CONTAINER`, `REAGENT`, `LAB_SUPPLY`, enforced by a check constraint; it only decides which fields the item type form shows and how the item types page groups items, and no report, transfer rule or stock logic reads it), `tracking_mode` (`SERIAL`/`QUANTITY`), `container_type` (sample containers only, null for the other two categories, e.g. EDTA, plain, fluoride, formalin), `unit_of_measure`, `reorder_level`, `allowed_service_roles` (`text[]`, null means it may go anywhere), `pack_size` (integer, default 1; information only, the ledger never converts), `pack_size_confirmed` (bool, false until the lab corrects the placeholder), `cold_storage` (bool, default false; display only: shows a "Keep cold" tag on the item types, stock, transfer and receive screens, blocks nothing) |
 | `batches` | A delivery of one item type | `item_type_id`, `lot_no`, `expiry_date`, `supplier`, `quantity`, `source` (`MANUAL`), `received_by` |
 | `units` | One row per physical item, **`SERIAL` items only** | `serial` (unique), `item_type_id`, `batch_id`, `state`, `current_location_id`, `current_transfer_id` |
 | `links` | **Many-to-many** link between an item and what it was used for | `unit_id` (null for `QUANTITY`), `batch_id`, `quantity` (1 for serial units), `reference_type` (`INVESTIGATION`/`ADMISSION`/`VISIT`/`PROCEDURE`/`SURGERY`/`DEPARTMENT`), `reference_ref`, `reference_source` (`manual`/`slip_scan`/`csv`/`emr`), `patient_hospital_no`, `patient_type` (`OUTPATIENT`/`INPATIENT`/`WALK_IN`), `payment_check` (`VERIFIED`/`UNVERIFIED`/`NOT_REQUIRED`), `issue_event_id`, `cleared_at` (set when returned unused) |
@@ -103,8 +103,13 @@ All tables use `id` (UUID) primary keys and `created_at`/`updated_at` unless not
 | `par_levels` | Target stock per location and item type. It never moves stock; it feeds the low flag and "suggest a request" | `location_id`, `item_type_id` (unique together), `target_quantity` (1 to 1,000,000), `minimum_quantity` (0 means no minimum; never above the target) |
 | `stock_counts` | One periodic count of bulk batches at a location | `location_id`, `status` (`OPEN`/`POSTED`/`CANCELLED`), `counted_by`, `counted_at`, `note`, `posted_by`, `posted_at` |
 | `stock_count_lines` | One counted batch within a count | `count_id`, `batch_id` (unique together), `counted_quantity`, `expected_quantity` (the ledger balance when the count was submitted, refreshed at posting if stock moved), `reason_code`, `note`, `adjustment_event_id` (the `ADJUSTED` event it posted, null when there was no variance) |
+| `conversions` | One conversion: who, where, when | `code` (`CNV…`, unique; it is also the lot of the batch that was made), `location_id`, `converted_by`, `converted_at`, `note`, `measure_label` (the word beside the amounts, such as mL; display only; moved here from the old recipe), voiding columns |
+| `conversion_lines` | The stock a conversion moved, each line tied to its ledger event | `conversion_id`, `direction` (`INPUT`, one per batch drawn, or `OUTPUT`, the one batch made), `item_type_id`, `batch_id`, `quantity` (loose pieces when `in_pieces`, otherwise the item's own unit), `in_pieces`, `event_id` (the `CONVERTED_OUT` or `CONVERTED_IN` event; unique) |
 | `investigation_imports` | Rows from the EMR export, **one row per test** | `investigation_ref` (`IXS…`), `patient_hospital_no`, `test_code`, `patient_type`, `payment_status`, `destination`, `status`, `raised_at`, `imported_at` |
 | `sync_log` | Records of CSV imports and later EMR syncs | `source`, `started_at`, `rows`, `errors` |
+| `issue_register_entries` | The Issue register: one row per bottle issued, copied at issue time (section 18) | `unit_id`, `issue_event_id` (unique), `serial`, `invoice_numbers` (`text[]`), `patient_name` (encrypted), `sex`, `age_text`, `patient_phone` (encrypted; kept so Return can copy it, not shown on the Issue register), `patient_context` (`OUTPATIENT`/`INPATIENT`/`WALK_IN`, nullable), `patient_location`, `tests` (`text[]`), `issued_by`, `location_id`, `issued_at` |
+| `collection_register_entries` | The Collection register: one row per collected (used) bottle, with its day code | `unit_id`, `return_event_id` (unique), `serial`, `day` (Lagos date), `day_no`, `day_code` (`M1`, `TH14`...), `invoice_numbers`, `patient_name` (encrypted, nullable), `sex`, `age_text`, `patient_location`, `patient_phone` (encrypted, nullable), `specimen`, `tests`, `collected_by`, `collected_at`. Unique on (`day`, `day_no`) |
+| `collection_day_counters` | The last day-code number used for each Lagos day | `day` (primary key), `last_no` |
 
 **Constraints and triggers**
 - `events`: a database trigger rejects `UPDATE`, `DELETE` and `TRUNCATE`, and write privileges are revoked. The ledger is append-only.
@@ -116,9 +121,11 @@ All tables use `id` (UUID) primary keys and `created_at`/`updated_at` unless not
 - Changing `item_types.pack_size` never changes a stock count or rewrites an event. Stock is counted in the item's own unit (packs or pieces); pack size only drives displayed equivalents. Equivalents ("about 4,000 pieces", with an "unconfirmed" marker until the lab confirms the size) appear beside pack quantities on Stock here (bulk tab), the Expiring stock report, the count review page and the count variance report; items whose unit is not a pack, or whose pack size is 1, show nothing.
 - `stock_counts`: a partial unique index allows only one `OPEN` count per location, so two people cannot post competing adjustments. `stock_counts`, `stock_count_lines` and `par_levels` have row-level security on with no policies, like the other tables (server access only).
 - A count variance is posted as one `ADJUSTED` event per line, whose `quantity` is the signed variance (counted minus expected). `v_quantity_balance` already adds `ADJUSTED` quantities, so the ledger needs no change.
+- A lab conversion writes two new event types: `CONVERTED_OUT` (takes the input off the shelf) and `CONVERTED_IN` (puts the output on it, against a new batch). Both move the shelf, so `v_quantity_balance`, `v_loose_pieces` and `location_reconciliation` count them and closing stock still equals the ledger balance. `CONVERTED_OUT` is not "used" and not "issued": nothing is owed back, so it stays out of `v_quantity_issued_outstanding` and the dashboard's usage figures. Voiding a conversion adds two more types that reverse them: `CONVERTED_OUT_VOIDED` (the input goes back on the shelf) and `CONVERTED_IN_VOIDED` (the output comes off it). The views count these too, and the reconciliation's converted-out and converted-in columns are net of them. `conversion_recipes`, `conversions` and `conversion_lines` have row-level security on with no policies (server access only). Once a recipe has been used by a conversion, its items and ratio cannot change (the name, unit label and shelf life can); turn it off and add a new one.
+- **Registers.** `issue_register_entries`, `collection_register_entries` and `collection_day_counters` have row-level security on with no policies (server access only), like the other tables. Register rows are snapshots, not joins, so they outlive the investigation. The patient's name, sex, age and phone live only here, never in `events`. See section 18.
 
 **Reporting views**
-- `v_location_reconciliation`: per location and period, dispatched / received / issued / returned (used) / restocked (returned unused) / voided or wasted / missing / on hand / unaccounted, for both modes.
+- `v_location_reconciliation`: per location and period, dispatched / received / issued / returned (used) / restocked (returned unused) / voided or wasted / missing / on hand / unaccounted, for both modes. It also reports packs opened, stock taken for a conversion and stock made by a conversion.
 - `v_quantity_balance`: on-hand quantity per batch per location, derived from the ledger.
 - `v_outstanding_issued`: serialized units still `ISSUED` past the threshold.
 - `v_open_discrepancies`: transfers closed with unscanned units or quantity shortfalls.
@@ -170,16 +177,18 @@ consumables-tracker/
 │   │   ├── store/                 STORE_KEEPER screens
 │   │   │   ├── stock-in/page.tsx          Receive a manual batch, mint serials for SERIAL items, print labels
 │   │   │   ├── dispatch/page.tsx          Create transfer; scan each unit or enter batch quantity; print transfer slip
+│   │   │   ├── receive/page.tsx           Scan slip; SERIAL items scanned one by one, QUANTITY items counted per batch; live "x of y" and missing list
+│   │   │   ├── stock/page.tsx             Serials and quantities on hand at this location (counts under stock/counts)
 │   │   │   └── transfers/
 │   │   │       ├── page.tsx               List of transfers and their status
 │   │   │       └── [id]/page.tsx          Transfer detail: serials, receipt status, discrepancies
 │   │   │
-│   │   ├── distribution/          DISTRIBUTOR screens (labs, wards, theatres, any point of use)
-│   │   │   ├── receive/page.tsx           Scan slip; SERIAL items scanned one by one, QUANTITY items counted per batch; live "x of y" and missing list
-│   │   │   ├── issue/page.tsx             Pick reference (investigation by MRN, admission, visit, procedure, surgery, department); scan item(s) or enter quantity; policy check; record collector; print label
-│   │   │   ├── return/page.tsx            Scan bottle, then choose outcome: Used / Unused (back to stock) / Unusable (void + reason)
-│   │   │   ├── void/page.tsx              Scan bottle, choose reason (for bottles voided outside the return flow)
-│   │   │   └── stock/page.tsx             Serials and quantities on hand at this location
+│   │   ├── lab/                   Point-of-use screens (labs, wards, theatres)
+│   │   │   ├── usage/issue/page.tsx       Pick reference (investigation by MRN, admission, visit, procedure, surgery, department); scan item(s) or enter quantity; policy check; record collector; print label
+│   │   │   ├── usage/return/page.tsx      Scan bottle, then choose outcome: Used / Unused (back to stock) / Unusable (void + reason)
+│   │   │   ├── usage/void/page.tsx        Scan bottle, choose reason (for bottles voided outside the return flow)
+│   │   │   ├── usage/used/, usage/handoffs/   Used for test; hand-offs between staff
+│   │   │   └── registers/, item-types/, test-catalog/
 │   │   │
 │   │   ├── reports/               SUPERVISOR / AUDITOR screens
 │   │   │   ├── reconciliation/page.tsx    Per location/period; drill down to staff, day, bottle
@@ -297,6 +306,7 @@ consumables-tracker/
    - A unit **not on this transfer** is rejected immediately (wrong slip or wrong location).
    - A duplicate scan is ignored with a clear message.
    - `QUANTITY` items: they scan the batch and type the counted quantity **before** the expected figure is shown.
+   - **Bottles sent as a whole pack or carton are not scanned bottle by bottle.** Dispatch puts every bottle of a whole pack or carton on the transfer as its own line, so Receive resolves the pack or carton label to the bottles of it that are on this transfer. Scan the **carton** (`CN`) to open its checklist ("3 of 10 packs received"; it receives nothing itself), then scan each **pack** (`PK`) inside it. Scanning a pack asks whether it is intact: **intact** receives all of its bottles; **not intact** takes the number of bottles that arrived and receives that many. The rest stay unscanned and become `MISSING_IN_TRANSIT` at close like any unscanned bottle. Nobody scanned the missing ones, so the bottles chosen as received are taken in serial order and the `RECEIVED` event carries `viaPack`, `packArrived` and `packSize` in its payload. A pack is only taken whole when **all** of its bottles were sent on this transfer; if only some were, those bottles were sent individually and are scanned individually (as are bottles that sit in a carton outside any pack). Pack and carton scans are checked on the server, so they need a connection; bottle scans still work offline.
 3. When they close the receipt:
    - Everything accounted for → transfer `RECEIVED`.
    - Some units unscanned → those serials become `MISSING_IN_TRANSIT`, the transfer becomes `RECEIVED_WITH_DISCREPANCY`, and the store keeper and supervisor are notified **with the exact serials**. For quantity items a shortfall is recorded the same way, by batch.
@@ -313,7 +323,7 @@ In practice this flow starts on the staff portal: the extension's side panel (se
 
 **Other references (ward, theatre, procedure, department).** The attendant picks the reference type and number (admission, visit, procedure, surgery) or a department for general use, then scans each unit or enters a quantity for bulk items.
 
-**Where each kind of issue is allowed (by the location's `service_role`).** A collection point, a store, or a location with no role may issue against any reference. A **bench section or the blood bank issues for its department only**: patient-linked references (investigation, admission, visit, procedure, surgery) are refused there with "X is a bench section: it uses stock for the department, not per patient. Issue it for a Department instead". The rule is checked in `issueUnit` and `issueQuantity` before any reference lookup, so the Issue page and the extension both obey it, and a supervisor override does not bypass it. The Issue page offers only Department in "Issued for" while the place being worked at is a bench or the blood bank (supervisors see the choices follow the "Working at" pick), and the extension panel shows a blocking message for a signed-in person whose home location is one of those.
+**Where each kind of issue is allowed (by the location's `service_role`).** Since 2026-11-23 **every location may issue against any reference**, including a bench section and the blood bank (they already issue per patient from the bench, so the earlier "department only" rule, corrections C2, was removed). The check still exists: `DEPARTMENT_ONLY_ROLES` in `lib/issue-location.ts` is now empty, and listing a service role there brings the restriction back everywhere at once (`issueUnit` and `issueQuantity` via `assertReferenceAllowedAtLocation`, the Issue page's "Issued for" choices, and the extension's `departmentOnly` flag from `/api/ext/me`). The service role still controls which item types a location may be sent (the dispatch rule).
 
 **Issue for a test (standard consumption).** A third way to issue on the Issue page, for the bulk items a test uses at a bench. The person picks a test and the number of tests run; the screen pre-fills the test's `test_standard_items` (quantity per test x number) and they can change a quantity, remove a line or add another bulk item, then enter the department. `issueForTest` then draws each line from the batches held at the working location, earliest expiry first, skipping expired batches and locking each batch in a fixed order; if any line cannot be filled from stock, nothing is issued. It writes one `ISSUED` event and one link per batch drawn (reference type `DEPARTMENT`, the test code on the link, no collector, no patient). The event payload carries `consumption: { testCode, tests, edited }`, where `edited` is true when the confirmed lines differ from the standard (compared on the server). Serialized items are refused: a bottle or tube is scanned and issued on its own. The standard lists are the lab's to define and are flagged unconfirmed on the Test catalog until they tick them; the flag blocks nothing. No report reads `edited` yet.
 
@@ -341,7 +351,7 @@ Anything still `ISSUED` past the threshold appears on the outstanding report.
 Used for units voided outside a return, for example expired or damaged stock found on the shelf, or a bottle whose investigation was cancelled. Scan the unit (or enter a quantity) and choose a reason; the state becomes `VOIDED` (or `WASTED` for quantities). Items that come back from a patient go through the return flow (7.5) instead.
 
 ### 7.7 Stock count (bulk items)
-For `QUANTITY` items nobody scans every use, so accountability comes from regular counts compared with what the ledger expects (`/distribution/counts`).
+For `QUANTITY` items nobody scans every use, so accountability comes from regular counts compared with what the ledger expects (`/store/stock/counts`).
 
 1. **Count blind.** The attendant sees every bulk batch the ledger says is on the shelf at the location, with no quantities, and enters what is physically there. A blank row means "not counted" and is left out; 0 means "none left".
 2. **Submit.** The server reads the ledger balance for each counted batch and stores it as the expected figure. Only now are the expected figures and variances shown. Only batches already on the books at the location can be counted; extra stock with no batch still goes through stock-in.
@@ -350,6 +360,21 @@ For `QUANTITY` items nobody scans every use, so accountability comes from regula
 5. **Cancel.** An open count can be cancelled with no change to stock, and the attendant can count again.
 
 A location's target and minimum per item are set on `/admin/par-levels` (one form per location). On the new-request page, **Suggest from target stock** pre-fills the request with `target - on hand - on the way` per item, never below zero. "On hand" is the ledger balance (the last posted count plus anything received since; bottles are counted from their units). "On the way" is submitted requests, approved quantities not yet dispatched, and dispatched quantities not yet received; drafts are ignored. This differs from the first spec ("target minus counted"), because it avoids asking again for stock that is already coming. Nothing is created until the person saves the request.
+
+### 7.8 Lab conversion (concentrate into a working solution)
+A lab sometimes turns stock it holds into a different item, for example concentrated formalin into the 10% solution. There are no recipes and no fixed ratio: the lab does the whole thing at the bench (`/lab/conversion`), and an admin sets nothing. Water and diluent are not tracked.
+
+1. **Pick and type.** The scientist picks an item the lab has on the shelf (only items with unexpired stock at the working location are listed) and types how much to take, in whole units. They then pick or type what is being made and how much of it, with one editable unit label (default mL, display only) beside both amounts, and optionally an expiry date and a note. The screen asks the server what that would do and shows the expiry date and the label code before anything is saved; a shortage or a bad expiry is refused with a message as they type. The preview writes nothing, so it never adds an item.
+2. **Take the input.** In one transaction the server takes the input off the shelf at the person's working location, the way Used for test does: earliest expiry first, expired batches skipped, a sealed pack opened when loose pieces are needed (an `OPENED` event), then one `CONVERTED_OUT` event per batch drawn. A 1 L bottle is one sealed pack of 1,000 pieces, so 200 mL leaves 800 loose.
+3. **Make the output.** A typed name that matches an existing item (ignoring capitals) uses that item. A name that matches none adds a new plain item first, inside the same transaction (category `REAGENT`, pack size 1, in the unit typed, bench supply, code made from the name), and the action refreshes the cached item list (`updateTag(CATALOG_TAG)`). A new batch of the output item is created, its lot being the conversion code (`CNV…`), with one `CONVERTED_IN` event at the same location. It is stored as whole units (pack size 1), never as a sealed pack. Its expiry is the date the lab gave, which cannot be in the past or later than the earliest expiry of the batches it was made from; with no date it takes that earliest expiry.
+4. **Link.** `conversions` and `conversion_lines` tie the output batch to the input batches, so a bottle of the working solution can be traced back to its concentrate. The batch `source` is `MANUAL`, the only value the enum allows.
+5. **Nothing half done.** The expiry is worked out again on the server from the batches actually drawn; a shortage or a failure writes nothing, including any new item. The code the preview showed is sent back, so the label the scientist saw is the one recorded.
+6. **Label.** Each conversion in the list has a **Print label** link: the output batch's own label (barcode: the batch code, so a scan finds the batch). Because the label is small, it shows the preparation date and the expiry in place of the quantity and lot.
+7. **Void.** A conversion can be voided while nothing from its output has moved; new reversing events put the input back and take the output off. An item the conversion added stays on the item list with no stock.
+
+The output can then be used through Used for test like any other mL item.
+
+7. **Void.** A conversion made by mistake can be voided from its row on `/lab/conversion` (permission `void`, at the location where it was made, with a required free-text reason). It is allowed only while nothing from the output batch has moved: the batch's only event must be the `CONVERTED_IN` that made it. The server locks the conversion and then the output batch, checks that, and writes one reversing event per line in the same transaction: `CONVERTED_OUT_VOIDED` for each input batch (the input goes back on the shelf, as whole units or loose pieces exactly as it left) and `CONVERTED_IN_VOIDED` for the output (it comes off the shelf). Nothing is deleted or edited. A pack that was opened for the conversion stays open, its millilitres returning to the loose balance. `conversions` records `voided_at`, `voided_by` and `void_reason`, and each line records its `void_event_id`. A voided conversion stays in the list, greyed, with its reason, and its label link is hidden. On the reconciliation report, taken for and made by conversion are net of reversals, so a voided conversion reads as nothing.
 
 ## 8. Business rules (enforced in `domain/rules.ts`)
 
@@ -405,7 +430,7 @@ Also check whether the EMR's printed request slip carries a barcode or QR. If it
 ## 11. Labels and hardware
 
 - **Bottle serial label:** Code 128 of the serial plus human-readable text; small enough for sample bottles.
-- **Batch/box label (`QUANTITY` items):** Code 128 of the batch code, item name, lot, and expiry.
+- **Batch/box label (`QUANTITY` items):** Code 128 of the batch code, item name, lot, and expiry. For stock the lab made by a conversion, the details line gives the preparation date and the expiry instead of the quantity and lot (the 50 x 25 mm label has room for one short line).
 - **Transfer slip:** `TRF-…` barcode, from/to locations, expected quantity, date, dispatching staff.
 - **Issue label:** investigation numbers (all tests sharing the tube), patient MRN, tests, date.
 - **Scanners:** any USB/Bluetooth HID scanner; `ScanInput` keeps focus and treats Enter as end-of-scan.
@@ -423,11 +448,40 @@ Also check whether the EMR's printed request slip carries a barcode or QR. If it
 
 Two permissions were added with stock counts (chosen per role on Admin > Roles like the others): `count_stock` (count bulk items at the person's own location and post the variance; given to `STORE_KEEPER`, `DISTRIBUTOR`, `SUPERVISOR` and `ADMIN`) and `manage_par_levels` (set target and minimum stock per location; given to `SUPERVISOR` and `ADMIN`). Custom roles get neither until an admin ticks them.
 
+Lab conversions use the permission `record_conversion` (do a conversion at the person's own working location; given to `DISTRIBUTOR`, `SUPERVISOR` and `ADMIN`, and enough to print the label for what was made). A second permission, `manage_conversions` (define the recipes), existed briefly and was removed with the recipes by `20261128000100_conversions_free_form.sql`, which also strips it from stored roles. Custom roles do not get `record_conversion` until an admin ticks it.
+
+One permission was added with the registers: `view_registers` (open the Issue and Collection registers and export or print them; given to `SUPERVISOR` and `ADMIN` only, because the registers show patient names; `AUDITOR` and `DISTRIBUTOR` do not get it unless an admin ticks it on Admin > Roles). Custom roles do not get it until an admin ticks it.
+
 Every event stores `user_id` (the EMR staff ID), so the reconciliation report can drill down to who handled what.
+
+### Menu permissions and the Roles screen (2026-12)
+
+The sidebar is set per role, in two layers, both on Admin > Roles:
+
+- **Sections.** `section_store`, `section_outlet`, `section_lab`, `section_reports`, `section_admin` show or hide a whole sidebar section. Store and Outlet share the same pages: the Store tick applies when the person is working at a store, the Outlet tick when they are at an outlet. At an outlet, Usage and Registers move from Lab to Outlet (`menuSectionOf` in `server/auth/permissions.ts`).
+- **Pages.** One `page_*` permission per sidebar entry (`page_dashboard`, `page_transfers`, `page_issue`, `page_users`, and so on). `PAGE_PERMISSION` maps each link to its tick.
+
+An entry shows, and its page opens, only when its section tick, its page tick and the permission for what the page does are all held (`canSeeMenu`, `navFor`, `canOpenPath`). The menu ticks only ever hide things; they never grant an action. A typed address for a page that is switched off is refused by `SessionGate` in `app/(app)/layout.tsx`, using the page address `proxy.ts` passes on. Server actions are still guarded only by the action permissions (`dispatch`, `issue`, ...). Pages that are not in the sidebar (Hand-offs, Profile) keep their own checks.
+
+**Layout of the Roles screen.** `PERMISSION_MODULES` (in `permissions.ts`) is the single list the screen draws and the Profile page reads (as `PERMISSION_GROUPS`): a module per section (General, Store, Outlet, Lab, Reports, Admin), a card per page, and in each card "Open the ... subsection" first, then what the page lets a person see and do. Each card has a select-all tick. An item's `also` list is a convenience of the screen only (`app/(app)/admin/roles/PermissionPicker.tsx`): ticking it ticks the others (shown as "Also selects ..."), and unticking one of those unticks it. `can()` never implies anything. A unit test checks that every permission appears exactly once.
+
+**See and do are separate where the pages allow it.** Permissions added with the menu work, each given by migration to every role that held what it was split from, so nobody lost access:
+
+| Permission | Meaning | Split from | Migration |
+|---|---|---|---|
+| `view_stock_in` | See deliveries, cartons, packs and batches (read-only); `stock_in` records them | `stock_in` | `20261206000200` |
+| `view_requests` | See stock requests (read-only); `create_request` and `review_requests` act on them | `create_request`, `review_requests`, `view_reports` | `20261206000200` |
+| `view_lab_dashboard` | Open Lab > Lab dashboard | `record_results` | `20261206000300` |
+| `cancel_transfer` | Cancel a draft transfer | `dispatch` | `20261206000400` |
+| `manage_handoffs` | Send bottles on, confirm receipt, answer return requests | `return` | `20261206000400` |
+
+`view_reports` no longer opens the request pages by itself; the built-in Auditor holds `view_requests` explicitly. The built-in roles hold every `section_*` and `page_*` tick, so what they see is still set by what they may do; roles created from now on start with no menu ticks. Migration `20261206000100_menu_permissions.sql` gave every existing role all of them.
+
+Still one permission for seeing and doing (candidates for later splits): Transfers (outgoing list and detail need `dispatch`), Return, Worksheets, Item types, Test catalog, every Admin page (`manage_*`), and the report pages (all share `view_reports`, so only their page tick separates them).
 
 ## 13. Reports
 
-1. **Reconciliation:** dispatched, received, issued, returned (used), restocked (returned unused), voided or wasted, missing, on hand, **unaccounted**, per location and period, for serial and quantity items.
+1. **Reconciliation:** dispatched, received, issued, returned (used), restocked (returned unused), voided or wasted, packs opened, taken for and made by a lab conversion, missing, on hand, **unaccounted**, per location and period, for serial and quantity items.
 2. **Open discrepancies:** transfers with unscanned units or quantity shortfalls, with exact serials.
 3. **Outstanding:** issued but not returned (used, unused or voided) past the threshold.
 4. **Orphan issues:** links whose reference isn't in the EMR export.
@@ -523,12 +577,12 @@ The portal is a Flutter web app that paints onto a canvas, so there is no page t
 | File | Role |
 |---|---|
 | `manifest.json` | Manifest V3; side panel; permissions `sidePanel` and `storage`; runs on the portal hosts |
-| `page-hook.js` | Runs in the portal page before its own code. Reads a copy of the investigation and lab-test API responses and keeps only a whitelist of fields. Never alters what the portal sends or receives |
+| `page-hook.js` | Runs in the portal page before its own code. Reads a copy of the investigation, lab-test and single-patient API responses and keeps only a whitelist of fields. Never alters what the portal sends or receives |
 | `content.js` | Receives the kept fields from the page, relays them to the panel, forwards scanner input, and navigates the portal to an investigation |
 | `sidepanel.html/.css/.js` | The panel: sign-in to the tracker, sync, Issue, Return and Look up |
 | `background.js` | Opens the panel from the toolbar icon; holds no state and no tokens |
 
-**Fields kept in the page:** investigation id and number, MRN, test name, payment status, status, destination, invoice number, admission id (used only to find other tests of the same admission that can share a bottle), whether an outpatient id is present, and the progress timestamps and names of the staff who started, prepared and verified. The patient's name, phone, date of birth, clinical summary, diagnosis, specimen and anything that looks like a result are dropped inside the page and never leave it.
+**Fields kept in the page:** investigation id and number, MRN, test name, payment status, status, destination, invoice number, admission id (used only to find other tests of the same admission that can share a bottle), whether an outpatient id is present, the patient's id (`patient_user_id`, the join key) and the progress timestamps and names of the staff who started, prepared and verified. From the single-patient response (`/api/v1/staff/patients/<id>`, not the search list) it also keeps the patient's full name, sex, phone, and ward and bed while admitted, and computes the age there ("12 days", "8 months", "10 years") so the date of birth is dropped in the page and never leaves it. Wallet and account balances, virtual account, next of kin, clinical summary, diagnosis, specimen and anything that looks like a result are dropped inside the page and never leave it. The patient is held in memory only: the panel does not write the name to browser storage.
 
 ### 17.3 The panel
 - **Issue:** shows the open investigation; the attendant scans a bottle. Tests of the same patient that can share it (same container type, and same invoice for outpatients and walk-ins or same admission for inpatients) are offered with it, so one scan links them all. A supervisor can override a container mismatch (or an unpaid investigation, where a policy blocks it) with a reason. The issue label can be printed (see "Issue from stock" and "Printing" below).
@@ -536,7 +590,7 @@ The portal is a Flutter web app that paints onto a canvas, so there is no page t
 - **Several bottles for one patient:** when the same patient has other pending tests that need a different container, the panel lists them under "These need a different bottle". The ticked tests are split into a plan of groups: tests that can share a bottle (same container, same invoice or admission) form one group and get one bottle, and each other group gets its own. Scanning issues the next bottle in the plan, one scan at a time. **Issue from stock** issues every bottle in the plan in one go (one `/api/ext/issue` call per group, in order). If a later group fails (for example nothing in stock), the bottles already issued stay issued, the error is shown with a button to print their labels, and the remaining groups can still be scanned.
 - **Items used with the bottle:** the bulk items for the open test (swabs and so on, pre-filled from the test's standard items and editable in the panel) are sent with the open investigation's bottle only, and are issued in the same database transaction as that bottle, so a shortage of swabs leaves no bottle issued. They are never repeated for the other bottles of the plan.
 - **Printing:** the extension prints nothing itself. Each issued bottle's label PDF is fetched from the tracker (`/api/issues/[serial]/label`) with the panel's own sign-in and opened in a new Chrome tab. Staff check it and print with the system print window (⌥⌘P on Mac, Ctrl+Shift+P on Windows), as in `docs/label-printing-setup.md`. Nothing is installed on the PC besides the printer's driver. After an issue from stock the label tab opens straight away; after a scanned issue the attendant presses Open label. With several bottles each label opens in its own tab, and reopening opens them all again.
-- **Return:** the same three outcomes as 7.5 (used, unused and intact, unusable).
+- **Return:** the same three outcomes as 7.5 (used, unused and intact, unusable). For a used bottle the panel shows the patient (name, sex, age) copied from the bottle's issue row, with editable Location, Phone and Specimen boxes, and shows the day code after the return (section 18).
 - **Look up:** scan any bottle to see what it was issued for, or see which bottles an investigation has.
 - **Sync:** every investigation the portal loads is recorded in `investigation_imports` the first time it is seen (`raw.source = portal`, queue `LAB`), and its status, invoice and progress are kept current. A sync failure never blocks issuing or returning.
 
@@ -559,7 +613,7 @@ Bearer-token authenticated and permission-checked like the web app; `/api/ext/is
 - Tokens are kept in `chrome.storage.session`, which is cleared when the browser closes, so a shared lab PC does not keep a sign-in.
 - The tracker address must be `https`; the panel refuses plain `http`.
 - The page hook is read-only, and each step is wrapped so a failure cannot break the portal.
-- What leaves the browser is the whitelisted fields above, sent to the tracker. As of this writing the sync sends every investigation the portal has loaded, not only the ones being issued. This is health data: it needs the hospital's sign-off and a data-protection review, and narrowing the sync is an open item (section 15).
+- What leaves the browser is the whitelisted fields above, sent to the tracker. The queue sync sends every investigation the portal has loaded, but never the patient's name, sex, age or phone: those travel only with an issue, for the investigation that is open, and are written to the Issue register. This is health data: it needs the hospital's sign-off and a data-protection review, and narrowing the sync is an open item (section 15).
 - The tracker never stores payment on the investigation record. Payment is read at issue time and used only as input to the issue policy (7.4); the check result is stored on the link. With every policy currently `NONE`, issuing is not blocked on payment.
 
 ### 17.6 Deployment
@@ -576,3 +630,61 @@ Bearer-token authenticated and permission-checked like the web app; `/api/ext/is
 - Scanner input is recognised by its serial shape outside text fields; if the serial format changes, the recogniser must change with it.
 - Issue from stock chooses by expiry only; it does not know which bottle is physically at the top of the shelf, so the label printed is the one for the bottle the server chose. If the attendant takes a different bottle, they should scan it instead.
 - Printing needs the helper running on the same PC. If the helper is stopped, the issue still succeeds and the labels can be printed again later from the panel once the helper is running.
+
+## 18. Registers (the Issue book and the Collection book)
+
+The lab keeps two paper books. The tracker replaces them with two registers, one page with two tabs. The full design, the decisions behind it and the build log are in `docs/registers.md`; this section is the summary.
+
+### 18.1 What they hold
+- **Issue register:** one row per bottle issued: invoice number(s), name, sex, age, test(s), and the system columns (time, issued by, bottle serial, location).
+- **Collection register:** one row per collected bottle, with its **day code**: invoice number(s), name, age, sex, location, phone, specimen, test(s), time, collected by, bottle serial. A collected bottle is the Return "used" outcome. One bottle can serve several investigations, so the code belongs to the bottle, not to each investigation. A re-collection after "Sample not adequate" is a new collection with a new code.
+- No amount, receipt number or NHIS columns: payment stays with the EMR. No shifts: a day runs 12:00 am to 11:59 pm Africa/Lagos time.
+
+### 18.2 How rows are written
+- **Snapshots, not joins.** A row is copied when the bottle is issued or collected. The portal sync keeps only open investigations, so a join would lose the patient once the investigation closes.
+- **Issue:** `issueUnit` calls `recordIssue` (`server/services/register.service.ts`) inside the same transaction as the `ISSUED` event, so both issue paths (the web Issue form and the extension) are covered by one call. Without name, sex and age no row is written and the bottle is still issued; anything partly filled in is refused. Invoice numbers come from the synced investigations; test names come from the catalog, falling back to the name the portal sent.
+- **Collection:** `returnUnit` calls `takeDayCode` and `recordCollection` inside the return transaction, for the "used" outcome only. Name, sex, age and phone are copied from the bottle's latest issue row; the collector can edit Location, Phone and Specimen. A bottle issued before go-live has no issue row: it still gets a code and a row, without patient details, and the return does not fail.
+- **The row is never the ledger.** `events` never receives a name, phone, sex or age. It is append-only, so anything written there could never be removed or encrypted afterwards.
+
+### 18.3 Day codes
+Monday `M`, Tuesday `T`, Wednesday `W`, Thursday `TH`, Friday `F`, Saturday `S`, Sunday `SU`, then a running number for that day: `M1`, `M2`, `TH14`. `lib/day-code.ts` works out the letter and the Lagos date with `Intl` and the `Africa/Lagos` zone, so the server's own timezone never matters. The next number is taken with an atomic upsert on `collection_day_counters` (`insert ... on conflict (day) do update set last_no = last_no + 1 returning last_no`) in the same transaction as the return, so two people collecting at once never share a number and a failed return releases its number. A unique constraint on (`day`, `day_no`) is the safety net. **The server assigns the code, never the device.**
+
+### 18.4 Reading the registers
+- `/reports/registers`: two tabs (Collection first), a date range (default today, Lagos), search by name, invoice number, day code, test, bottle, location, phone, specimen or staff name, 50 rows a page. The search runs in memory on the decrypted rows of the range: there is no blind index for names, on purpose. A range is read up to 5,000 rows, and the page says when it was cut short.
+- `/api/registers/export` (Excel or CSV) and `/print/registers` (landscape A4, opens the print window; "Save as PDF" there gives a PDF) return every matching row, not one page. `lib/register-format.ts` defines the columns once for the page, print and export. CSV cells are guarded against formula injection.
+- All three need `view_registers` (Supervisor and Admin by default, set per role on Admin > Roles).
+
+### 18.5 Privacy
+- Names are kept **permanently**, like the paper book. There is no purge.
+- **Name and phone are encrypted** with `server/security/field-crypto.ts`, using four contexts in `ENC_CONTEXT` (`issueRegisterName`, `issueRegisterPhone`, `collectionRegisterName`, `collectionRegisterPhone`). Copying a value from the issue row to the collection row decrypts with one context and encrypts with the other; the Drizzle column type does this, so the raw stored text must never be copied.
+- Sex is stored plainly. Age is stored as text computed when the row is written; **the date of birth is never stored**, and the extension computes the age in the portal page and drops the date of birth there.
+- The extension holds the patient in memory only (17.2). The registers need their own permission because names are on screen.
+
+### 18.6 The encryption key: backup and versioning
+This is the one risk that cannot be fixed after the fact, so it is written down here.
+
+**What the code does today** (`server/security/field-crypto.ts`):
+- There is **one** data key, `FIELD_ENCRYPTION_KEY` (32 random bytes, base64), held in the app's environment (Netlify, marked secret) and never in the database. It is the same key that protects the stored MRNs, and now also every register name and phone.
+- **There is no key versioning.** The `enc:v1:` prefix on a stored value names the *format*, not the key. A stored value does not say which key encrypted it, and the code can hold only one key at a time. There is no key rotation and no script to re-encrypt with a new key.
+- A wrong or changed key does not give blank names: decryption throws "could not be decrypted. Check FIELD_ENCRYPTION_KEY." Because the register pages, export and print decrypt every row in the range, they would fail outright, not show a partial list.
+- The column's context string is bound into every value (authenticated data). **Renaming an `ENC_CONTEXT` entry makes every existing value in that column unreadable**, the same as losing the key. Never rename one.
+- Outside production a fixed development key is used and a warning is printed. **Never use it with real patient data.** In production a missing key throws.
+
+**What follows:**
+- If `FIELD_ENCRYPTION_KEY` is lost or changed, every name and phone in both registers is gone for good. Unlike an MRN, a register name cannot be fetched again: the portal sync keeps only open investigations, and the register replaces the paper book. **A database backup alone does not protect the registers**, because the key is not in it.
+- Treat the key as permanent. Do not "rotate" it by editing the environment variable.
+
+**Before go-live (a checklist for the hospital, not for the code):**
+1. Store a copy of `FIELD_ENCRYPTION_KEY` in at least two places that are separate from the database and from Netlify (for example the hospital IT team's password vault, and a sealed copy held by a named senior person). Do the same for `FIELD_INDEX_KEY`.
+2. Write down who holds each copy and who may use it.
+3. Prove the backup: decrypt one real register row with the copy of the key (a local run with the key in `.env.local` is enough) and check the name reads correctly. A backup that has never been tested is not a backup.
+4. Keep the key with each database backup's restore instructions, so a restore into a new project can be read.
+
+**Decision to make before any rotation is needed:** the cheap time to add key versioning is now, while the register is small. The design would be a key id in the stored value (for example `enc:v2:<keyid>:...`), the environment holding a small set of keys with one marked current, decryption choosing the key by the id in the value, encryption always using the current key, and a script that re-encrypts rows with the current key (the same shape as `scripts/encrypt-existing-patient-fields.ts`). Old `enc:v1:` values would keep decrypting with the original key. This is **not built**. Until it is, rotation is not possible.
+
+### 18.7 Known limits
+- Return is online-only, on the web and in the extension, so the server always answers with the code at once. There is no offline "code pending" state, because the offline outbox only queues dispatch and receive scans. Building an offline return path would be separate work.
+- `patient` is optional on `POST /api/ext/issue`, so a lab PC with an old extension still issues but writes no register row. Make it required once every PC has the new extension.
+- Registers are not editable after the fact, apart from Location, Phone and Specimen at collection. Whether and by whom they may be corrected later is still an open item (`docs/registers.md`, section 9).
+- The extension depends on the portal's undocumented patient response (`/api/v1/staff/patients/<id>`: `full_name`, `sex`, `date_of_birth`, `phone`, `active_admission.ward_name` and `bed_name`). If the portal changes those names, the patient will not load and the panel will not issue.
+- Ward and bed are taken from `active_admission`, present only while the patient is admitted; otherwise the location is the context ("Inpatient", "Outpatient", "Walk-in"). No clinic name is available for outpatients.

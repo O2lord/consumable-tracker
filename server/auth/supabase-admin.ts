@@ -58,6 +58,45 @@ export async function deleteAuthUser(id: string): Promise<void> {
   await fetch(`${url}/auth/v1/admin/users/${id}`, { method: "DELETE", headers: headers(key), cache: "no-store" });
 }
 
+// --- Storage (the public "login-pictures" bucket) ---------------------------------------------------
+
+/** The address anyone can load an object of a public bucket from. Needs only SUPABASE_URL. */
+export function publicStorageUrl(bucket: string, objectPath: string): string | null {
+  const { SUPABASE_URL } = env();
+  if (!SUPABASE_URL) return null;
+  return `${SUPABASE_URL.replace(/\/$/, "")}/storage/v1/object/public/${bucket}/${objectPath}`;
+}
+
+/** Uploads one file to a bucket. Never overwrites: a name that already exists is an error. */
+export async function uploadStorageObject(args: {
+  bucket: string;
+  objectPath: string;
+  body: ArrayBuffer;
+  contentType: string;
+}): Promise<void> {
+  const { url, key } = config();
+  const res = await fetch(`${url}/storage/v1/object/${args.bucket}/${args.objectPath}`, {
+    method: "POST",
+    headers: { ...headers(key), "Content-Type": args.contentType, "x-upsert": "false" },
+    body: args.body,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as AuthBody & { error?: string };
+    throw new Error(`Supabase Storage refused the upload (${res.status}): ${body.message ?? body.error ?? describe(body)}`);
+  }
+}
+
+/** Best-effort delete of one object. A missing object is not an error. */
+export async function deleteStorageObject(bucket: string, objectPath: string): Promise<void> {
+  const { url, key } = config();
+  await fetch(`${url}/storage/v1/object/${bucket}/${objectPath}`, {
+    method: "DELETE",
+    headers: headers(key),
+    cache: "no-store",
+  }).catch(() => {});
+}
+
 export async function setAuthPassword(id: string, password: string): Promise<void> {
   const { url, key } = config();
   const res = await fetch(`${url}/auth/v1/admin/users/${id}`, {

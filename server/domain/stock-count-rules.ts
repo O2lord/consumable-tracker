@@ -1,3 +1,4 @@
+import { roundQuantity } from "../../lib/units";
 import { ValidationError } from "./errors";
 import { COUNT_SHORT_REASONS, COUNT_SURPLUS_REASONS, type CountVarianceReason } from "./types";
 
@@ -12,9 +13,9 @@ export const COUNT_REASON_LABEL: Record<CountVarianceReason, string> = {
   OTHER: "Other (explain in the note)",
 };
 
-/** counted minus expected: negative is a shortfall, positive is a surplus. */
+/** counted minus expected: negative is a shortfall, positive is a surplus. Rounded so 0.1 + 0.2 against 0.3 is no variance. */
 export function countVariance(counted: number, expected: number): number {
-  return counted - expected;
+  return roundQuantity(counted - expected);
 }
 
 /** Like countVariance, but a figure that was not counted (null) has no variance. */
@@ -58,5 +59,5 @@ export function isBelowMinimum(onHand: number, minimum: number): boolean {
 
 /** What to ask for to get back to target, never negative. */
 export function shortfallToTarget(target: number, onHand: number, onTheWay: number): number {
-  return Math.max(target - onHand - onTheWay, 0);
+  return Math.max(roundQuantity(target - onHand - onTheWay), 0);
 }

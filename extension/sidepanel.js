@@ -30,13 +30,17 @@ const state = {
   unit: null,
   voidReasons: null,
   cache: {}, // investigation key -> { payload, at }: the last good read of each investigation, kept until Chrome closes
+  // The patient's name, sex, age, phone and ward for the investigations read in this panel. Memory only, on purpose:
+  // it is never written to the cache above (which is saved to storage), so a patient's name is not kept by the
+  // extension once the panel is closed.
+  patientMem: {},
   queueItems: [], // every investigation the portal tab has loaded (from the content script), newest last
   synced: {}, // investigation number -> what was last sent to the tracker, so it is sent only when it changes
   syncNote: {}, // investigation number -> a short line about the last update to the tracker
   syncing: false,
   syncAgain: false,
   extra: new Set(), // investigation numbers ticked to share the bottle being issued
-  consumables: null, // { key, confirmed, lines: [{ itemTypeId, name, unitOfMeasure, quantity }] } for the open test, editable
+  consumables: null, // { key, lines: [{ itemTypeId, name, unitOfMeasure, quantity }] } for the open test, editable
   bulkItems: null, // every bulk item that can be added to the list (null until loaded)
   addQuery: "", // what is typed in the add-item search box, kept across redraws
   consumablesIssued: new Set(), // keys (investigation|test) whose items are already issued, so a second bottle does not issue them again
@@ -340,7 +344,17 @@ function resolvePortal(raw) {
   if (raw.notInvestigation) return null;
   const saved = raw.key ? state.cache[raw.key] : null;
   if (saved && (raw.loading || raw.notLoaded)) {
-    return { ...saved.payload, key: raw.key, cachedAt: saved.at };
+    // The saved copy never holds the patient (see patientMem): put it back from memory, or say it is missing.
+    const patient = state.patientMem[raw.key] || null;
+    const copy = { ...saved.payload, key: raw.key, cachedAt: saved.at, data: { ...saved.payload.data, patient } };
+    if (!patient) {
+      copy.ok = false;
+      copy.problems = [
+        ...(copy.problems || []),
+        "The patient's details are not loaded. Press Refresh on the portal page, then Read page.",
+      ];
+    }
+    return copy;
   }
   return raw;
 }
@@ -359,9 +373,15 @@ function setPortal(raw) {
 
   // Keep the last good read of each investigation, so the panel still has it if the portal later shows nothing.
   if (raw && raw.ok && raw.key) {
+    // The patient stays in memory; the copy that is saved to storage has none.
+    if (raw.data && raw.data.patient) {
+      state.patientMem[raw.key] = raw.data.patient;
+      const keys = Object.keys(state.patientMem);
+      if (keys.length > 50) delete state.patientMem[keys[0]];
+    }
     const saved = state.cache[raw.key];
     if (!saved || saved.at !== raw.capturedAt) {
-      state.cache[raw.key] = { payload: raw, at: raw.capturedAt || Date.now() };
+      state.cache[raw.key] = { payload: { ...raw, data: { ...raw.data, patient: null } }, at: raw.capturedAt || Date.now() };
       saveCache();
     }
   }
@@ -407,7 +427,7 @@ const SYNC_NOTE = {
   NOTHING_TO_SAVE: "",
 };
 
-/** What the tracker is sent for one investigation: times and staff names only, never result values. */
+/** What the tracker is sent for one investigation: times, staff names and the specimen type, never result values. */
 function syncBody(it) {
   return {
     investigationRef: it.investigationRef,
@@ -425,6 +445,7 @@ function syncBody(it) {
     startedBy: it.startedBy,
     preparedBy: it.preparedBy,
     verifiedBy: it.verifiedBy,
+    specimen: it.specimen || undefined,
   };
 }
 
@@ -536,7 +557,7 @@ function collectedRow(dl, ref) {
   // Only a bottle still out there means the sample is collected. One returned as used, unused or unusable leaves
   // the investigation free for another bottle.
   const stillOut = list.some((b) => b.state === "ISSUED");
-  box.append(stillOut ? chip("Already collected", "info") : chip("Returned, another bottle can be issued", "alt"));
+  box.append(stillOut ? chip("Already collected", "info") : chip("Returned", "alt"));
   for (const b of list) {
     // The bottle's own state decides, not the link: a bottle returned as used is RETURNED but its link stays open.
     // The word stays "Returned"; the colour says how it came back. For the full history the attendant copies the code and looks it up.
@@ -573,20 +594,15 @@ async function fetchTestMatch(name) {
 }
 
 /**
- * Cross-checks what was read. "Raised as" is how the investigation is billed: Walk-in and Outpatient
- * investigations get an invoice that must be paid, Inpatient ones are charged to the admission and show
- * no invoice. A mismatch usually means a field was read wrongly (or the portal changed), so it is shown
- * as a warning for the attendant. It never blocks an issue by itself.
+ * Cross-checks what was read. Walk-in and Outpatient investigations get an invoice that must be paid. An Inpatient
+ * investigation may or may not carry an invoice: the test goes ahead and the patient settles at discharge, so an
+ * invoice on an inpatient test is normal and is not flagged. A mismatch below usually means a field was read wrongly
+ * (or the portal changed), so it is shown as a warning for the attendant. It never blocks an issue by itself.
  */
 function sanityWarnings(d) {
   const warnings = [];
   const hasInvoice = !!(d.invoice && d.invoice.trim() && d.invoice.trim() !== "-");
   const label = PATIENT_TYPE_LABEL[d.patientType] || "";
-  if (d.patientType === "INPATIENT" && hasInvoice) {
-    warnings.push(
-      `Raised as Inpatient, but it has an invoice (${d.invoice}). Inpatient investigations are normally charged to the admission with no invoice. Check Context and Invoice on the portal.`,
-    );
-  }
   if ((d.patientType === "WALK_IN" || d.patientType === "OUTPATIENT") && !hasInvoice) {
     warnings.push(
       `Raised as ${label}, but no invoice number was read. Payment normally goes through an invoice, so check the portal before issuing.`,
@@ -643,6 +659,13 @@ function renderPortal() {
   const dl = el("dl", "kv");
   kv(dl, "Investigation", d.investigationRef || "-");
   kv(dl, "Test", d.testName || "-");
+  // The name is shown so staff can confirm the right patient before issuing (it is also what the registers record).
+  if (d.patient) {
+    kv(dl, "Patient", d.patient.name || "-");
+    const sex = d.patient.sex ? d.patient.sex.charAt(0).toUpperCase() + d.patient.sex.slice(1) : "";
+    kv(dl, "Sex, age", [sex, d.patient.ageText].filter(Boolean).join(", ") || "-");
+    if (d.patient.location) kv(dl, "Location", d.patient.location);
+  }
   kv(dl, "Patient no.", d.mrn || "-");
   kv(dl, "Raised as", chip(PATIENT_TYPE_LABEL[d.patientType] || d.context || "Not shown", d.patientType ? "" : "bad"));
   const payKind = d.payment === "PAID" ? "ok" : d.payment === "UNPAID" ? (d.patientType === "INPATIENT" ? "" : "bad") : "warn";
@@ -723,12 +746,6 @@ function issueGate() {
   const tm = state.testMatches[d.testName];
   if (tm && tm.match === null) reasons.push(`"${d.testName}" is not in the test catalog. Ask an admin to add it.`);
   if (u && u.can && !u.can.issue) reasons.push("Your account is not allowed to issue bottles.");
-  // A bench section or the blood bank uses stock for its department, not per patient.
-  if (u && u.departmentOnly) {
-    reasons.push(
-      `${u.locationName || "Your location"} uses stock for its department, not per patient, so a bottle cannot be issued to an investigation from here. Use Issue on the tracker instead.`,
-    );
-  }
   return { blocked: reasons.length > 0, silent: false, reasons, needsOverride };
 }
 
@@ -774,7 +791,6 @@ function currentConsumables() {
   if (!state.consumables || state.consumables.key !== key) {
     state.consumables = {
       key,
-      confirmed: Boolean(tm.match.standardItemsConfirmed),
       lines: (tm.match.standardItems || []).map((i) => ({ ...i })),
     };
   }
@@ -796,9 +812,6 @@ function renderConsumables() {
   if (done) {
     box.append(el("p", "muted small", "These items are already issued for this test. Scanning another bottle will not issue them again."));
     return;
-  }
-  if (!c.confirmed) {
-    box.append(el("p", "muted small", "The lab has not confirmed this list yet. Correct any quantity that is wrong."));
   }
   for (const line of c.lines) {
     const row = el("div", "consumable");
@@ -1185,6 +1198,9 @@ async function doIssue(serial, opts = {}) {
         investigationRef: first.investigationRef,
         testName: first.testName,
         mrn: d.mrn,
+        // The patient on the open page: every test on the bottle belongs to the same patient (same MRN). For the
+        // issue register; the tracker keeps the name and phone encrypted and never puts them in the ledger.
+        patient: d.patient || undefined,
         patientType: first.patientType || d.patientType,
         payment: first.payment,
         collectorType,
@@ -1279,7 +1295,7 @@ function hideBusy() {
 
 /**
  * Opens a label PDF in a new tab. Staff look at the label there and print it with the system dialogue (Cmd+Option+P on
- * Mac, Ctrl+Shift+P on Windows), the same as the Open PDF buttons in the web app. Nothing is installed on the PC.
+ * Mac, Ctrl+Shift+P on Windows), the same as the Print buttons in the web app. Nothing is installed on the PC.
  * The PDF is fetched here with the panel's own sign-in, because a new tab to the tracker would not have it.
  */
 function openPdf(blob) {
@@ -1366,6 +1382,11 @@ async function lookupReturn(serial) {
   }
 }
 
+/*
+ * The collection register's Location, Phone and Specimen are no longer typed here: the tracker copies them from the
+ * issue register row and the bottle's container type when the bottle is returned as Used.
+ */
+
 function renderUnit() {
   const u = state.unit;
   const card = $("unit-card");
@@ -1380,6 +1401,14 @@ function renderUnit() {
   kv(dl, "At", u.locationName);
   if (u.references.length) {
     kv(dl, "Issued to", u.references.map((r) => r.ref + (r.testCode ? ` (${r.testCode})` : "")).join(", "));
+  }
+  // The patient's name, so the collector can confirm the right patient (bottles issued before the registers went live
+  // have none).
+  if (u.collection && u.collection.patientName) {
+    kv(dl, "Patient", u.collection.patientName);
+    const sex = u.collection.sex ? u.collection.sex.charAt(0).toUpperCase() + u.collection.sex.slice(1) : "";
+    const line = [sex, u.collection.ageText].filter(Boolean).join(", ");
+    if (line) kv(dl, "Sex, age", line);
   }
   card.append(dl);
 
@@ -1426,7 +1455,7 @@ async function doReturn(outcome) {
   try {
     const res = await api("/api/ext/return", { method: "POST", body });
     const what = res.became === "RETURNED" ? "marked as used" : res.became === "IN_STOCK" ? "back in stock" : "voided";
-    banner("return-msg", "ok", `${res.serial} ${what}.`);
+    banner("return-msg", "ok", `${res.serial} ${what}.${res.dayCode ? ` Collection code ${res.dayCode}.` : ""}`);
     beep(true);
     // A bottle returned as used or unusable frees the investigation for another bottle, which takes its items
     // with it again; so forget that the items were already issued for it.
@@ -1656,12 +1685,17 @@ function renderLookup() {
   for (const s of b.journey) {
     const li = el("li");
     const head = el("div");
-    head.append(el("strong", "", EVENT_LABEL[s.type] || s.type.replace(/_/g, " ")), el("span", "muted small", `  ${fmtTime(s.at)}`));
+    head.append(
+      el("strong", "", s.label || EVENT_LABEL[s.type] || s.type.replace(/_/g, " ")),
+      el("span", "muted small", `  ${fmtTime(s.at)}`),
+    );
     li.append(head);
-    const bits = [s.locationName, s.userName];
-    if (s.transferCode) bits.push(`transfer ${s.transferCode}`);
-    if (s.reasonCode) bits.push(`reason ${s.reasonCode}`);
-    li.append(el("div", "muted small", bits.join(" · ")));
+    // Same wording as the tracker's Bottle history: a hand-off reads "From -> To by Person", the rest "Place · Person".
+    let line = s.userName && s.userName !== "-" ? (s.moved ? `${s.locationName} by ${s.userName}` : `${s.locationName} · ${s.userName}`) : s.locationName;
+    if (s.transferCode) line += ` · transfer ${s.transferCode}`;
+    if (s.reasonCode) line += ` · reason ${s.reasonCode}`;
+    if (s.details) line += ` · ${s.details}`;
+    li.append(el("div", "muted small", line));
     if (s.note) li.append(el("div", "small", s.note));
     ol.append(li);
   }

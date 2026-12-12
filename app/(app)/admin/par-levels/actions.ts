@@ -18,8 +18,9 @@ export async function saveParLevelsAction(_prev: FormState, formData: FormData):
   for (let i = 0; i < ids.length; i++) {
     const target = targets[i] === "" || targets[i] === undefined ? null : Number(targets[i]);
     const minimum = minimums[i] === "" || minimums[i] === undefined ? 0 : Number(minimums[i]);
-    if ((target !== null && !Number.isInteger(target)) || !Number.isInteger(minimum)) {
-      return { error: "Targets and minimums must be whole numbers" };
+    // Whole or part: the service checks each against the item's unit (parts only for litre, mL, kg and the like).
+    if ((target !== null && !Number.isFinite(target)) || !Number.isFinite(minimum)) {
+      return { error: "Targets and minimums must be numbers" };
     }
     if (target === null && minimum > 0) {
       return { error: "A minimum needs a target. Set a target for that item or clear its minimum" };

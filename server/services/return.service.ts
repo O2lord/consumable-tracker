@@ -9,9 +9,11 @@ import { requireVoidReason } from "../db/queries/reasons";
 import { links, locations, units } from "../db/schema";
 import { InvalidSerialError, NotFoundError, ValidationError, WrongLocationError } from "../domain/errors";
 import { assertCanReturnQuantity, decideReturn, resolveWorkLocation } from "../domain/issue-rules";
+import { acceptsDecimals, roundQuantity } from "../../lib/units";
 import { transition } from "../domain/state-machine";
 import type { Actor, QuantityReturnOutcome, ReturnOutcome } from "../domain/types";
 import { isValidBatchCode, normalizeCode, parseSerial } from "../../lib/serial";
+import { recordCollection } from "./register.service";
 import {
   returnQuantitySchema,
   returnUnitSchema,
@@ -20,7 +22,9 @@ import {
 } from "../../types/issue";
 
 // Return (architecture 7.5). A SERIAL bottle comes back one of three ways:
-//   USED      ISSUED -> RETURNED (closes the loop for its references)
+//   USED      ISSUED -> RETURNED (closes the loop for its references). This is the collection: it takes the day
+//             code (M1, TH14 ...) and writes the collection register row in the same transaction (registers.md).
+//             Each department keeps its own book, so the number counts within the day and the location returned at
 //   UNUSED    ISSUED -> IN_STOCK at the same location, its links cleared; or, where the location does
 //             not allow reuse, voided with reason UNUSED
 //   UNUSABLE  ISSUED -> VOIDED with a reason
@@ -33,6 +37,8 @@ export interface ReturnUnitResult {
   /** What actually happened, which differs from `outcome` when reuse is switched off. */
   became: "RETURNED" | "IN_STOCK" | "VOIDED";
   reasonCode: string | null;
+  /** The collection register code (for example "TH14"), only when the bottle was collected (outcome USED). */
+  dayCode: string | null;
 }
 
 export async function returnUnit(rawInput: ReturnUnitInput, actor: Actor, conn: DbOrTx = db()): Promise<ReturnUnitResult> {
@@ -50,8 +56,13 @@ export async function returnUnit(rawInput: ReturnUnitInput, actor: Actor, conn: 
     if (unit.state !== "ISSUED") {
       throw new ValidationError(`${serial} is ${unit.state.toLowerCase().replace(/_/g, " ")}, not issued, so it cannot be returned`);
     }
-    if (unit.locationId !== workLocationId) {
-      throw new WrongLocationError(`${serial} was issued from a different location`);
+    // A bottle is often issued at one place (GOPD) and collected at another (a ward, a clinic, the bench), so a used or
+    // unusable bottle is received wherever it turns up. Only an unused bottle must go back to the location that issued
+    // it, because it returns to that location's shelf.
+    if (input.outcome === "UNUSED" && unit.locationId !== workLocationId) {
+      throw new WrongLocationError(
+        `${serial} was issued from a different location. An unused bottle goes back to the location that issued it`,
+      );
     }
 
     const [location] = await tx
@@ -69,10 +80,15 @@ export async function returnUnit(rawInput: ReturnUnitInput, actor: Actor, conn: 
 
     const step = transition(unit.state, decision.action);
     const now = new Date();
-    await tx.update(units).set({ state: step.to }).where(eq(units.id, unit.id));
+    const returnEventId = randomUUID();
+    // The bottle now sits with whoever received it, so the location reports count it there, not where it was issued.
+    await tx
+      .update(units)
+      .set(step.to === "IN_STOCK" ? { state: step.to } : { state: step.to, currentLocationId: workLocationId })
+      .where(eq(units.id, unit.id));
     await appendEvents(tx, [
       {
-        id: randomUUID(),
+        id: returnEventId,
         unitId: unit.id,
         batchId: unit.batchId,
         quantity: 1,
@@ -97,11 +113,30 @@ export async function returnUnit(rawInput: ReturnUnitInput, actor: Actor, conn: 
       await tx.update(links).set({ clearedAt: now }).where(and(eq(links.unitId, unit.id), isNull(links.clearedAt)));
     }
 
+    // Only a used bottle is a collection. It gets its code here, in the same transaction as the event, so two people
+    // collecting at once never share a code and a failed return does not burn a number.
+    const collection =
+      decision.action === "RETURN_USED"
+        ? await recordCollection(tx, {
+            unitId: unit.id,
+            serial,
+            containerType: unit.containerType ?? null,
+            returnEventId,
+            collectedBy: actor.userId,
+            locationId: workLocationId,
+            at: now,
+            patientLocation: input.patientLocation,
+            patientPhone: input.patientPhone,
+            specimen: input.specimen,
+          })
+        : null;
+
     return {
       serial,
       outcome: input.outcome,
       became: step.to === "RETURNED" ? "RETURNED" : step.to === "IN_STOCK" ? "IN_STOCK" : "VOIDED",
       reasonCode,
+      dayCode: collection?.dayCode ?? null,
     };
   });
 }
@@ -137,8 +172,9 @@ export async function returnQuantity(
       throw new ValidationError("This batch is serialized: scan each bottle to return it");
     }
 
-    const outstanding = await quantityIssuedOutstanding(tx, batch.id, workLocationId);
-    assertCanReturnQuantity(input.quantity, outstanding);
+    const outstanding = roundQuantity(await quantityIssuedOutstanding(tx, batch.id, workLocationId));
+    const quantity = roundQuantity(input.quantity);
+    assertCanReturnQuantity(quantity, outstanding, acceptsDecimals(batch.unitOfMeasure));
     const reasonCode = input.outcome === "WASTED" ? await requireVoidReason(tx, input.reasonCode) : null;
 
     await appendEvents(tx, [
@@ -146,7 +182,7 @@ export async function returnQuantity(
         id: randomUUID(),
         unitId: null,
         batchId: batch.id,
-        quantity: input.quantity,
+        quantity,
         type: input.outcome === "WASTED" ? "WASTED" : "RETURNED_UNUSED",
         locationId: workLocationId,
         userId: actor.userId,
@@ -158,6 +194,6 @@ export async function returnQuantity(
       },
     ]);
 
-    return { batchCode: batch.code, itemName: batch.itemName, quantity: input.quantity, outcome: input.outcome };
+    return { batchCode: batch.code, itemName: batch.itemName, quantity, outcome: input.outcome };
   });
 }

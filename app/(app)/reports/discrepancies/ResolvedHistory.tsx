@@ -4,6 +4,7 @@ import { StatCard } from "@/components/ui/StatCard";
 import { Tag } from "@/components/ui/Tag";
 import { Pagination } from "@/components/ui/Pagination";
 import type { PageInfo } from "@/lib/pagination";
+import { formatQuantity } from "@/lib/units";
 import { tableClass, tdClass, thClass } from "@/components/ui/styles";
 
 interface Props {
@@ -24,13 +25,13 @@ const when = (date: Date) => date.toLocaleString("en-GB", { dateStyle: "medium",
 
 /** "10 pieces" for a resolution of loose pieces, otherwise the bare number. */
 function amount(n: number, inPieces: boolean): string {
-  return inPieces ? `${n.toLocaleString("en-GB")} ${n === 1 ? "piece" : "pieces"}` : String(n);
+  return inPieces ? `${n.toLocaleString("en-GB")} ${n === 1 ? "piece" : "pieces"}` : formatQuantity(n);
 }
 
 /** Whole units and loose pieces cannot be added together, so a total shows them side by side: "4 + 30 pieces". */
 function total(side: { units: number; pieces: number }): string {
-  if (side.pieces === 0) return String(side.units);
-  return side.units > 0 ? `${side.units} + ${amount(side.pieces, true)}` : amount(side.pieces, true);
+  if (side.pieces === 0) return formatQuantity(side.units);
+  return side.units > 0 ? `${formatQuantity(side.units)} + ${amount(side.pieces, true)}` : amount(side.pieces, true);
 }
 
 /** The three count cards for the history tab, worked out over everything the filter matches, not just this page. */

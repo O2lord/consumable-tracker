@@ -35,12 +35,7 @@ export default async function ProfilePage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">My profile</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Your account details and what your role lets you do. To change any of this, ask an admin.
-        </p>
-      </div>
+      <h1 className="sr-only">My profile</h1>
 
       <section className={`${cardClass} flex flex-col gap-5 md:flex-row md:items-start md:gap-6`}>
         <div

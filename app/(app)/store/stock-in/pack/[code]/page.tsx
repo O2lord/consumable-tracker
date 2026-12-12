@@ -15,7 +15,7 @@ export const metadata = { title: "Pack" };
 
 /** One pack or roll: where it came from, and the bottles in it (each links to its own history). */
 export default async function PackPage({ params }: { params: Promise<{ code: string }> }) {
-  await requirePermission("stock_in");
+  await requirePermission("view_stock_in");
   const { code } = await params;
   const pack = await getPackView(code);
   if (!pack) notFound();
@@ -86,12 +86,6 @@ export default async function PackPage({ params }: { params: Promise<{ code: str
                 Bottles in this {noun.toLowerCase()}{" "}
                 <span className="font-normal text-muted">({pack.totalBottles.toLocaleString("en-GB")})</span>
               </h2>
-              <p className="mt-1 text-sm text-zinc-500">
-                Open a bottle to see its history. Print the labels of every bottle in this {noun.toLowerCase()} together.
-                {transferredCount > 0
-                  ? ` ${transferredCount.toLocaleString("en-GB")} transferred out (struck through) will not be printed again.`
-                  : ""}
-              </p>
             </div>
             {printable > 0 ? <LabelButtons pack={pack.code} only="bottles" label="Print bottle labels" /> : null}
           </div>
@@ -101,10 +95,6 @@ export default async function PackPage({ params }: { params: Promise<{ code: str
       ) : (
         <section className={panelClass}>
           <h2 className="mb-1 text-[17px] font-semibold">Counted by the piece</h2>
-          <p className="text-sm text-zinc-500">
-            This {noun.toLowerCase()} is counted stock, so its pieces have no labels of their own. The{" "}
-            {noun.toLowerCase()} label above is the one to scan.
-          </p>
         </section>
       )}
     </div>

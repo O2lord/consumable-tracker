@@ -2,14 +2,19 @@ import { describe, expect, it } from "vitest";
 import {
   ALPHABET,
   generateBatchCode,
+  generateCartonCode,
   generateCode,
   generateDeliveryCode,
+  generatePackCode,
   generateSerial,
   isValidBatchCode,
   isValidDeliveryCode,
+  isValidItemCode,
   isValidSerial,
   normalizeCode,
+  parseCartonCode,
   parseDeliveryCode,
+  parsePackCode,
   parseSerial,
 } from "../../lib/serial";
 
@@ -54,7 +59,7 @@ describe("check digit", () => {
     const serial = generateSerial();
     expect(isValidSerial(serial.slice(0, -1))).toBe(false);
     expect(isValidSerial(serial + "0")).toBe(false);
-    expect(isValidSerial("XX" + serial.slice(2))).toBe(false);
+    expect(isValidSerial("PK" + serial.slice(2))).toBe(false);
     expect(isValidSerial("")).toBe(false);
     expect(isValidSerial("CT!@#$%^&*(")).toBe(false);
   });
@@ -84,6 +89,59 @@ describe("normalizeCode / parseSerial", () => {
 
   it("generateCode works with any alphabet-only prefix", () => {
     expect(generateCode("AB").startsWith("AB")).toBe(true);
+  });
+});
+
+describe("item codes on bottle serials", () => {
+  it("starts a serial with the item's code, and the serial is still 11 valid characters", () => {
+    const serial = generateSerial(undefined, "PT");
+    expect(serial).toHaveLength(11);
+    expect(serial.startsWith("PT")).toBe(true);
+    for (let i = 0; i < 500; i++) expect(isValidSerial(generateSerial(undefined, "ED"))).toBe(true);
+    expect(parseSerial(serial.toLowerCase())).toBe(serial);
+  });
+
+  it("still accepts bottles made with the old CT prefix", () => {
+    expect(isValidSerial(generateSerial())).toBe(true);
+  });
+
+  it("covers the prefix in the check character, so a wrong item code is rejected", () => {
+    const serial = generateSerial(undefined, "PT");
+    for (const ch of "ABCDEFGHJKMNQRSTVWXYZ") {
+      if (ch === serial[0]) continue;
+      expect(isValidSerial(ch + serial.slice(1)), `${ch}${serial.slice(1)}`).toBe(false);
+    }
+  });
+
+  it("accepts two letters from the alphabet and nothing that already means something", () => {
+    for (const ok of ["PT", "ED", "BN", "GT", "SC"]) expect(isValidItemCode(ok), ok).toBe(true);
+    for (const reserved of ["CT", "BT", "DV", "PK", "CN"]) expect(isValidItemCode(reserved), reserved).toBe(false);
+    for (const bad of ["", "P", "PTX", "P1", "1P", "PL", "UT", "IT", "OT", "pt"]) expect(isValidItemCode(bad), bad).toBe(false);
+  });
+
+  it("refuses to make a serial with a reserved or malformed item code", () => {
+    expect(() => generateSerial(undefined, "PK")).toThrow();
+    expect(() => generateSerial(undefined, "P")).toThrow();
+    expect(() => generateSerial(undefined, "PL")).toThrow();
+  });
+
+  it("never reads a carton, pack, batch or delivery code as a bottle, whatever its prefix", () => {
+    for (let i = 0; i < 500; i++) {
+      expect(isValidSerial(generateCartonCode())).toBe(false);
+      expect(isValidSerial(generatePackCode())).toBe(false);
+      expect(isValidSerial(generateBatchCode())).toBe(false);
+      expect(isValidSerial(generateDeliveryCode())).toBe(false);
+    }
+  });
+
+  it("never reads a bottle as a carton, pack, batch or delivery code", () => {
+    for (const item of ["PT", "ED", "CT"]) {
+      const serial = generateSerial(undefined, item);
+      expect(parseCartonCode(serial)).toBe(null);
+      expect(parsePackCode(serial)).toBe(null);
+      expect(isValidBatchCode(serial)).toBe(false);
+      expect(isValidDeliveryCode(serial)).toBe(false);
+    }
   });
 });
 

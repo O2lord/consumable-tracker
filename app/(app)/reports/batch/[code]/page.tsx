@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { getBatchReport } from "@/server/services/report.service";
+import { BackButton } from "@/components/ui/BackButton";
 import { tableClass, tdClass, thClass } from "@/components/ui/styles";
 
 export const metadata = { title: "Batch" };
@@ -15,11 +17,9 @@ export default async function BatchReportPage({ params }: { params: Promise<{ co
   if (!report) {
     return (
       <div className="flex max-w-xl flex-col gap-3">
+        <BackButton href="/reports/bottle" label="Back to bottle history" />
         <h1 className="text-[22px] font-bold tracking-tight">Batch not found</h1>
         <p className="text-sm text-zinc-500">No batch with that code is in the system.</p>
-        <Link href="/reports/bottle" className="text-sm underline">
-          Back to bottle history
-        </Link>
       </div>
     );
   }
@@ -29,9 +29,9 @@ export default async function BatchReportPage({ params }: { params: Promise<{ co
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="font-mono text-[22px] font-bold tracking-tight">{batch.code}</h1>
-        <p className="mt-1 text-sm text-zinc-500">
-          {batch.quantity} x {batch.itemName}
+        <h1 className="sr-only">{batch.code}</h1>
+        <p className="text-sm text-zinc-500">
+          {formatQuantity(batch.quantity)} x {batch.itemName}
           {batch.lotNo ? `, lot ${batch.lotNo}` : ""}
           {batch.expiryDate ? `, expires ${batch.expiryDate}` : ""}
           {batch.supplier ? `, from ${batch.supplier}` : ""}.

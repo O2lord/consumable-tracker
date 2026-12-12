@@ -2,6 +2,7 @@
 // No browser APIs here, so it is unit-tested directly (tests/unit/offline-sync-core.test.ts).
 
 import type { SyncEvent, SyncEventKind, SyncResult } from "../types/sync";
+import type { BottleScan, BottleScanOutcome } from "../types/dispatch-scan";
 
 export interface QueuedEvent {
   /** Generated on the device when the scan happens. The server applies each id at most once. */
@@ -72,6 +73,53 @@ export function planResults(sent: readonly string[], results: readonly SyncResul
     else if (r.status === "REJECTED") plan.rejected.push({ id, message: r.message });
     else if (r.status === "HOLD") plan.held.push({ id, message: r.message });
     else plan.retry.push(id);
+  }
+  return plan;
+}
+
+/**
+ * The bottle count a receiving screen shows: what the server has confirmed plus what is still waiting on this device.
+ *
+ * The confirmed part is the HIGHEST of the page's own figure and the last count the sync loop got back from the server,
+ * so a page or pop-up refresh that was read before the latest scans landed can never make the count drop. The result
+ * never goes above what was expected.
+ */
+export function scannedToShow(input: {
+  expected: number;
+  /** The count the screen was last given by a page or pop-up refresh. */
+  viewScanned: number;
+  /** The highest count the sync loop has had confirmed for this transfer, if any. */
+  confirmedScanned?: number;
+  /** Scans for this transfer saved on this device and not yet settled by the server. */
+  waiting: number;
+}): number {
+  const confirmed = Math.max(input.viewScanned, input.confirmedScanned ?? 0);
+  return Math.max(0, Math.min(input.expected, confirmed + Math.max(0, input.waiting)));
+}
+
+export interface BottlePlan {
+  /** Newly put on the draft. */
+  added: BottleScan[];
+  /** Already on the draft (a repeat, or put there from another screen): nothing to send again. */
+  duplicates: BottleScan[];
+  /** Refused by the server, with the reason. They stay on screen for a person to look at. */
+  refused: { scan: BottleScan; message: string }[];
+}
+
+/**
+ * Sorts the server's answer for a group of dispatch bottles into what to do with each one. A bottle the server said
+ * nothing about is treated as refused rather than sent again, so a server that keeps leaving one out can never keep
+ * the queue spinning.
+ */
+export function planBottleResults(sent: readonly BottleScan[], results: readonly BottleScanOutcome[]): BottlePlan {
+  const byId = new Map(results.map((r) => [r.id, r]));
+  const plan: BottlePlan = { added: [], duplicates: [], refused: [] };
+  for (const scan of sent) {
+    const r = byId.get(scan.id);
+    if (!r) plan.refused.push({ scan, message: `${scan.serial}: the server gave no answer for it. Scan it again` });
+    else if (r.kind === "ok") plan.added.push(scan);
+    else if (r.kind === "duplicate") plan.duplicates.push(scan);
+    else plan.refused.push({ scan, message: r.message });
   }
   return plan;
 }

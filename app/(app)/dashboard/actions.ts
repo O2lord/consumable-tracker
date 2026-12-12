@@ -73,6 +73,8 @@ export async function saveWidgetPrefAction(
     sameSite: "lax",
     httpOnly: true,
   });
+  // The same widget settings drive the location dashboard and the all-locations Overview.
   revalidatePath("/dashboard");
+  revalidatePath("/admin/overview");
   return { ok: true };
 }

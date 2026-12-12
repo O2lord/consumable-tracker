@@ -8,7 +8,7 @@ import { listTransfers } from "@/server/services/transfer.service";
 // A distributor only sees transfers headed to their own location.
 
 export async function GET(request: NextRequest) {
-  const auth = await guard("dispatch", "receive", "view_discrepancies", "view_reports");
+  const auth = await guard("dispatch", "view_transfers", "receive", "view_discrepancies", "view_reports");
   if (auth.error) return auth.error;
   const { session } = auth;
 

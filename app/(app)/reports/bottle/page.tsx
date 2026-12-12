@@ -11,10 +11,7 @@ export default async function BottleSearchPage({ searchParams }: { searchParams:
 
   return (
     <div className="flex max-w-md flex-col gap-4">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Bottle history</h1>
-        <p className="mt-1 text-sm text-zinc-500">Scan or type a serial to see everything that has happened to it.</p>
-      </div>
+      <h1 className="sr-only">Bottle history</h1>
       <BottleSearch />
     </div>
   );

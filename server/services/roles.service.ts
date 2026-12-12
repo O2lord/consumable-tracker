@@ -5,6 +5,7 @@ import { isUniqueViolation } from "../db/errors";
 import { roles, users } from "../db/schema";
 import { NotFoundError, ValidationError } from "../domain/errors";
 import { ADMIN_PERMISSIONS, PERMISSIONS, isPermission, type Permission } from "../auth/permissions";
+import { forgetSession } from "../auth/session";
 import type { RoleInput, RoleUpdate } from "../../types/admin";
 import type { DbOrTx } from "../audit/events";
 
@@ -108,6 +109,8 @@ export async function updateRole(input: RoleUpdate, conn: DbOrTx = db()) {
       })
       .where(eq(roles.code, input.code))
       .returning();
+    // Everyone holding this role should pick up the new permissions on their next request, not after the cache expires.
+    forgetSession();
     return row;
   } catch (err) {
     if (isUniqueViolation(err)) throw new ValidationError(`A role called "${input.name}" already exists`);

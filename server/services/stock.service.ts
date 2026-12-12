@@ -4,8 +4,10 @@ import type { DbOrTx } from "../audit/events";
 import { db } from "../db/client";
 import { batches, events, itemTypes, links, units } from "../db/schema";
 import { pageInfo, type Paged } from "../../lib/pagination";
+import type { StockContents } from "../../lib/stock-contents";
+import { parseCartonCode, parsePackCode } from "../../lib/serial";
 
-// What a location holds right now (distribution/stock). Serialized items are counted from the units
+// What a location holds right now (store/stock). Serialized items are counted from the units
 // table; bulk items come from the ledger views, so on hand and "out with patients" always agree
 // with the events.
 
@@ -14,26 +16,55 @@ export async function getLocationStock(locationId: string, conn: DbOrTx = db()) 
     .select({
       itemCode: itemTypes.code,
       itemName: itemTypes.name,
+      reorderLevel: itemTypes.reorderLevel,
+      coldStorage: itemTypes.coldStorage,
       state: units.state,
       total: count(),
     })
     .from(units)
     .innerJoin(itemTypes, eq(itemTypes.id, units.itemTypeId))
     .where(and(eq(units.currentLocationId, locationId), inArray(units.state, ["IN_STOCK", "ISSUED"])))
-    .groupBy(itemTypes.code, itemTypes.name, units.state)
+    .groupBy(itemTypes.code, itemTypes.name, itemTypes.reorderLevel, itemTypes.coldStorage, units.state)
     .orderBy(itemTypes.name);
 
-  const byItem = new Map<string, { itemCode: string; itemName: string; inStock: number; issued: number }>();
+  // The soonest expiry among the bottles on the shelf, per item. Bottles already issued are not shelf stock.
+  const expiryRows = await conn.execute<{ item_code: string; next_expiry: string | null }>(sql`
+    select it.code as item_code, to_char(min(b.expiry_date), 'YYYY-MM-DD') as next_expiry
+    from consumables.units u
+    join consumables.batches b on b.id = u.batch_id
+    join consumables.item_types it on it.id = u.item_type_id
+    where u.current_location_id = ${locationId}::uuid and u.state = 'IN_STOCK' and b.expiry_date is not null
+    group by it.code
+  `);
+  const nextExpiryByItem = new Map(expiryRows.map((r) => [r.item_code, r.next_expiry] as const));
+
+  const byItem = new Map<
+    string,
+    { itemCode: string; itemName: string; inStock: number; issued: number; reorderLevel: number; coldStorage: boolean }
+  >();
   for (const r of serialRows) {
-    const row = byItem.get(r.itemCode) ?? { itemCode: r.itemCode, itemName: r.itemName, inStock: 0, issued: 0 };
+    const row = byItem.get(r.itemCode) ?? {
+      itemCode: r.itemCode,
+      itemName: r.itemName,
+      inStock: 0,
+      issued: 0,
+      reorderLevel: Number(r.reorderLevel) || 0,
+      coldStorage: Boolean(r.coldStorage),
+    };
     if (r.state === "IN_STOCK") row.inStock += Number(r.total);
     else row.issued += Number(r.total);
     byItem.set(r.itemCode, row);
   }
 
+  const contents = await getInStockContents(locationId, conn);
+  const empty: StockContents = { cartons: 0, packs: 0, bottles: 0 };
+
   const quantityRows = await conn.execute<{
     batch_code: string;
+    item_code: string;
     item_name: string;
+    reorder_level: number;
+    expiry_date: string | null;
     on_hand: number;
     loose: number;
     issued_out: number;
@@ -45,14 +76,17 @@ export async function getLocationStock(locationId: string, conn: DbOrTx = db()) 
     pack_size_confirmed: boolean;
     cold_storage: boolean;
   }>(sql`
-    select b.batch_code, b.item_name, b.on_hand, coalesce(lp.loose, 0)::int as loose,
-           coalesce(o.outstanding, 0)::int as issued_out,
+    select b.batch_code, it.code as item_code, b.item_name, b.on_hand, coalesce(lp.loose, 0)::int as loose,
+           it.reorder_level::double precision as reorder_level,
+           to_char(bt.expiry_date, 'YYYY-MM-DD') as expiry_date,
+           coalesce(o.outstanding, 0)::double precision as issued_out,
            coalesce(ip.issued_pieces, 0)::int as issued_pieces,
            coalesce(us.used_out, 0)::int as used_out,
            coalesce(us.used_pieces, 0)::int as used_pieces,
            it.unit_of_measure as unit, it.pack_size, it.pack_size_confirmed, it.cold_storage
     from consumables.v_quantity_balance b
     join consumables.item_types it on it.id = b.item_type_id
+    left join consumables.batches bt on bt.id = b.batch_id
     left join consumables.v_quantity_issued_outstanding o
       on o.batch_id = b.batch_id and o.location_id = b.location_id
     left join consumables.v_loose_pieces lp
@@ -67,7 +101,7 @@ export async function getLocationStock(locationId: string, conn: DbOrTx = db()) 
     left join (
       -- Used for test (bench usage): whole units in quantity, loose pieces in pieces with quantity 0.
       select batch_id, location_id,
-             coalesce(sum(quantity), 0)::int as used_out,
+             coalesce(sum(quantity), 0)::double precision as used_out,
              coalesce(sum(pieces) filter (where quantity = 0 and pieces > 0), 0)::int as used_pieces
       from consumables.events
       where type = 'USED' and unit_id is null
@@ -80,10 +114,18 @@ export async function getLocationStock(locationId: string, conn: DbOrTx = db()) 
   `);
 
   return {
-    serial: [...byItem.values()],
+    serial: [...byItem.values()].map((r) => ({
+      ...r,
+      nextExpiry: nextExpiryByItem.get(r.itemCode) ?? null,
+      contents: contents.get(r.itemCode) ?? empty,
+    })),
     quantity: quantityRows.map((r) => ({
       batchCode: r.batch_code,
+      itemCode: r.item_code,
       itemName: r.item_name,
+      // The item's reorder level, and this batch's expiry date (YYYY-MM-DD) when it has one.
+      reorderLevel: Number(r.reorder_level) || 0,
+      expiryDate: r.expiry_date,
       // Sealed packs (onHand) and the loose pieces of opened packs, shown together as "9 packs + 80 pieces".
       onHand: r.on_hand,
       loose: r.loose,
@@ -143,11 +185,11 @@ export async function getAvailableByItemType(
 
   const quantityRows = await conn.execute<{ item_type_id: string; total: number }>(sql`
     select bal.item_type_id,
-           coalesce(sum(greatest(bal.on_hand - coalesce(res.reserved, 0), 0)), 0)::int as total
+           coalesce(sum(greatest(bal.on_hand - coalesce(res.reserved, 0), 0)), 0)::double precision as total
     from consumables.v_quantity_balance bal
     join consumables.batches b on b.id = bal.batch_id
     left join (
-      select ti.batch_id, sum(case when ti.in_pieces then 0 else ti.quantity_dispatched end)::int as reserved
+      select ti.batch_id, sum(case when ti.in_pieces then 0 else ti.quantity_dispatched end)::double precision as reserved
       from consumables.transfer_items ti
       join consumables.transfers t on t.id = ti.transfer_id
       where t.status = 'DRAFT'
@@ -406,7 +448,7 @@ export async function listReturnedAtLocationPage(locationId: string, page: numbe
 
 /**
  * One serialized item type at one location, split three ways for the stock item page:
- *   available - IN_STOCK bottles on the shelf
+ *   stock     - what is on the shelf, said as whole cartons, whole packs and loose bottles (see listInStockAtLocation)
  *   issued    - ISSUED and not yet returned, with the patient they went to
  *   returned  - every return (used, unused or voided), newest first
  * Returns null when the item code is unknown.
@@ -415,12 +457,7 @@ export async function getSerialItemAtLocation(locationId: string, itemCode: stri
   const [item] = await conn.select({ id: itemTypes.id, code: itemTypes.code, name: itemTypes.name }).from(itemTypes).where(eq(itemTypes.code, itemCode));
   if (!item) return null;
 
-  const available = await conn
-    .select({ serial: units.serial, batchCode: batches.code, expiryDate: batches.expiryDate })
-    .from(units)
-    .innerJoin(batches, eq(batches.id, units.batchId))
-    .where(and(eq(units.currentLocationId, locationId), eq(units.itemTypeId, item.id), eq(units.state, "IN_STOCK")))
-    .orderBy(units.serial);
+  const stock = await listInStockAtLocation(conn, locationId, item.id);
 
   const issuedRows = await conn
     .select({
@@ -461,5 +498,236 @@ export async function getSerialItemAtLocation(locationId: string, itemCode: stri
     .orderBy(desc(events.occurredAt), desc(links.createdAt));
   const returned = [...new Map(returnedRows.map((r) => [r.eventId, r])).values()];
 
-  return { item, available, issued, returned };
+  return { item, stock, issued, returned };
+}
+
+/**
+ * The first half of the on-the-shelf queries: the IN_STOCK bottles at a location (of one item type, or all), and which
+ * packs and cartons are WHOLE there, meaning every bottle that was ever in them is on this shelf. A pack or carton that
+ * already lost a bottle (issued, sent elsewhere) is not whole, so what is left of it is said as smaller parts.
+ * Followed by a select by the caller.
+ */
+function inStockCte(locationId: string, itemTypeId?: string) {
+  return sql`
+    with here as (
+      select u.id, u.serial, u.item_type_id, u.batch_id, u.pack_id, u.carton_id
+      from consumables.units u
+      where u.current_location_id = ${locationId}::uuid
+        and u.state = 'IN_STOCK'
+        ${itemTypeId ? sql`and u.item_type_id = ${itemTypeId}::uuid` : sql``}
+    ),
+    whole_packs as (
+      select u.pack_id as id
+      from consumables.units u
+      where u.pack_id in (select pack_id from here where pack_id is not null)
+      group by u.pack_id
+      having count(*) = (select count(*) from here h where h.pack_id = u.pack_id)
+    ),
+    whole_cartons as (
+      select u.carton_id as id
+      from consumables.units u
+      where u.carton_id in (select carton_id from here where carton_id is not null)
+        -- Only a store keeps cartons sealed. A lab, ward or theatre works in packs, so a carton there is shown as its packs.
+        and exists (select 1 from consumables.locations l where l.id = ${locationId}::uuid and l.type = 'STORE')
+      group by u.carton_id
+      having count(*) = (select count(*) from here h where h.carton_id = u.carton_id)
+    )
+  `;
+}
+
+/** What a location has on the shelf of each serialized item, by item code: whole cartons, whole packs, loose bottles. */
+export async function getInStockContents(locationId: string, conn: DbOrTx = db()): Promise<Map<string, StockContents>> {
+  const rows = await conn.execute<{ item_code: string; cartons: number; packs: number; bottles: number }>(sql`
+    ${inStockCte(locationId)}
+    select it.code as item_code,
+           count(distinct h.carton_id) filter (where h.carton_id in (select id from whole_cartons))::int as cartons,
+           count(distinct h.pack_id) filter (
+             where h.pack_id in (select id from whole_packs)
+               and (h.carton_id is null or h.carton_id not in (select id from whole_cartons))
+           )::int as packs,
+           count(*) filter (
+             where (h.pack_id is null or h.pack_id not in (select id from whole_packs))
+               and (h.carton_id is null or h.carton_id not in (select id from whole_cartons))
+           )::int as bottles
+    from here h
+    join consumables.item_types it on it.id = h.item_type_id
+    group by it.code
+  `);
+  return new Map(rows.map((r) => [r.item_code, { cartons: r.cartons, packs: r.packs, bottles: r.bottles }] as const));
+}
+
+export interface ShelfCarton {
+  code: string;
+  batchCode: string;
+  expiryDate: string | null;
+  packs: number;
+  bottles: number;
+}
+export interface ShelfPack {
+  code: string;
+  /** The carton it came in, when that carton is not whole on this shelf any more. */
+  cartonCode: string | null;
+  batchCode: string;
+  expiryDate: string | null;
+  bottles: number;
+}
+export interface ShelfBottle {
+  serial: string;
+  batchCode: string;
+  expiryDate: string | null;
+}
+
+/** The shelf of one item at one location as rows: whole cartons, then whole packs, then loose bottles. */
+async function listInStockAtLocation(conn: DbOrTx, locationId: string, itemTypeId: string) {
+  const cartons = await conn.execute<{ code: string; batch_code: string; expiry_date: string | null; packs: number; bottles: number }>(sql`
+    ${inStockCte(locationId, itemTypeId)}
+    select c.code, b.code as batch_code, b.expiry_date::text as expiry_date,
+           count(distinct h.pack_id)::int as packs, count(*)::int as bottles
+    from here h
+    join consumables.cartons c on c.id = h.carton_id
+    join consumables.batches b on b.id = h.batch_id
+    where h.carton_id in (select id from whole_cartons)
+    group by c.code, b.code, b.expiry_date
+    order by c.code
+  `);
+  const packs = await conn.execute<{ code: string; carton_code: string | null; batch_code: string; expiry_date: string | null; bottles: number }>(sql`
+    ${inStockCte(locationId, itemTypeId)}
+    select p.code, c.code as carton_code, b.code as batch_code, b.expiry_date::text as expiry_date, count(*)::int as bottles
+    from here h
+    join consumables.packs p on p.id = h.pack_id
+    join consumables.batches b on b.id = h.batch_id
+    left join consumables.cartons c on c.id = h.carton_id
+    where h.pack_id in (select id from whole_packs)
+      and (h.carton_id is null or h.carton_id not in (select id from whole_cartons))
+    group by p.code, c.code, b.code, b.expiry_date
+    order by p.code
+  `);
+  const bottles = await conn.execute<{ serial: string; batch_code: string; expiry_date: string | null }>(sql`
+    ${inStockCte(locationId, itemTypeId)}
+    select h.serial, b.code as batch_code, b.expiry_date::text as expiry_date
+    from here h
+    join consumables.batches b on b.id = h.batch_id
+    where (h.pack_id is null or h.pack_id not in (select id from whole_packs))
+      and (h.carton_id is null or h.carton_id not in (select id from whole_cartons))
+    order by h.serial
+  `);
+  return {
+    cartons: cartons.map((r): ShelfCarton => ({ code: r.code, batchCode: r.batch_code, expiryDate: r.expiry_date, packs: r.packs, bottles: r.bottles })),
+    packs: packs.map(
+      (r): ShelfPack => ({ code: r.code, cartonCode: r.carton_code, batchCode: r.batch_code, expiryDate: r.expiry_date, bottles: r.bottles }),
+    ),
+    bottles: bottles.map((r): ShelfBottle => ({ serial: r.serial, batchCode: r.batch_code, expiryDate: r.expiry_date })),
+  };
+}
+
+export type ShelfContainer =
+  | {
+      kind: "carton";
+      code: string;
+      itemName: string;
+      batchCode: string;
+      expiryDate: string | null;
+      /** Packs of this carton with bottles on this shelf, and how many bottles each holds here of all it ever held. */
+      packs: { code: string; here: number; total: number }[];
+      /** Bottles of this carton that were never in a pack and are on this shelf. */
+      bottles: ShelfBottle[];
+    }
+  | {
+      kind: "pack";
+      code: string;
+      itemName: string;
+      cartonCode: string | null;
+      batchCode: string;
+      expiryDate: string | null;
+      /** Bottles of the pack on this shelf, and how many it ever held. */
+      bottles: ShelfBottle[];
+      total: number;
+    };
+
+/**
+ * A carton or pack on one location's shelf of one item: a carton lists its packs, a pack lists its bottles. Null when the
+ * code is not a carton or pack label, is not of this item, or has nothing on this shelf.
+ */
+export async function getContainerAtLocation(
+  locationId: string,
+  itemCode: string,
+  containerInput: string,
+  conn: DbOrTx = db(),
+): Promise<ShelfContainer | null> {
+  const cartonCode = parseCartonCode(containerInput);
+  const packCode = cartonCode ? null : parsePackCode(containerInput);
+  if (!cartonCode && !packCode) return null;
+
+  if (cartonCode) {
+    const [c] = await conn.execute<{ id: string; item_name: string; batch_code: string; expiry_date: string | null }>(sql`
+      select c.id, it.name as item_name, b.code as batch_code, b.expiry_date::text as expiry_date
+      from consumables.cartons c
+      join consumables.item_types it on it.id = c.item_type_id
+      join consumables.batches b on b.id = c.batch_id
+      where c.code = ${cartonCode} and it.code = ${itemCode}
+    `);
+    if (!c) return null;
+    const packs = await conn.execute<{ code: string; here: number; total: number }>(sql`
+      select p.code,
+             (count(*) filter (where u.state = 'IN_STOCK' and u.current_location_id = ${locationId}::uuid))::int as here,
+             count(*)::int as total
+      from consumables.units u
+      join consumables.packs p on p.id = u.pack_id
+      where u.carton_id = ${c.id}::uuid
+      group by p.code
+      having count(*) filter (where u.state = 'IN_STOCK' and u.current_location_id = ${locationId}::uuid) > 0
+      order by p.code
+    `);
+    const loose = await conn.execute<{ serial: string }>(sql`
+      select u.serial
+      from consumables.units u
+      where u.carton_id = ${c.id}::uuid and u.pack_id is null
+        and u.state = 'IN_STOCK' and u.current_location_id = ${locationId}::uuid
+      order by u.serial
+    `);
+    if (packs.length === 0 && loose.length === 0) return null;
+    return {
+      kind: "carton",
+      code: cartonCode,
+      itemName: c.item_name,
+      batchCode: c.batch_code,
+      expiryDate: c.expiry_date,
+      packs: packs.map((p) => ({ code: p.code, here: p.here, total: p.total })),
+      bottles: loose.map((l) => ({ serial: l.serial, batchCode: c.batch_code, expiryDate: c.expiry_date })),
+    };
+  }
+
+  const [p] = await conn.execute<{
+    id: string;
+    item_name: string;
+    carton_code: string | null;
+    batch_code: string;
+    expiry_date: string | null;
+  }>(sql`
+    select p.id, it.name as item_name, c.code as carton_code, b.code as batch_code, b.expiry_date::text as expiry_date
+    from consumables.packs p
+    join consumables.item_types it on it.id = p.item_type_id
+    join consumables.batches b on b.id = p.batch_id
+    left join consumables.cartons c on c.id = p.carton_id
+    where p.code = ${packCode} and it.code = ${itemCode}
+  `);
+  if (!p) return null;
+  const [t] = await conn.execute<{ total: number }>(sql`select count(*)::int as total from consumables.units where pack_id = ${p.id}::uuid`);
+  const bottles = await conn.execute<{ serial: string }>(sql`
+    select u.serial
+    from consumables.units u
+    where u.pack_id = ${p.id}::uuid and u.state = 'IN_STOCK' and u.current_location_id = ${locationId}::uuid
+    order by u.serial
+  `);
+  if (bottles.length === 0) return null;
+  return {
+    kind: "pack",
+    code: packCode as string,
+    itemName: p.item_name,
+    cartonCode: p.carton_code,
+    batchCode: p.batch_code,
+    expiryDate: p.expiry_date,
+    bottles: bottles.map((b) => ({ serial: b.serial, batchCode: p.batch_code, expiryDate: p.expiry_date })),
+    total: t?.total ?? bottles.length,
+  };
 }

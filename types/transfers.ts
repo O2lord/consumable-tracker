@@ -27,8 +27,8 @@ export type ConfirmTransferInput = z.infer<typeof confirmTransferSchema>;
 export const resolveDiscrepancySchema = z.object({
   transferItemId: z.uuid(),
   resolution: z.enum(["FOUND", "WRITTEN_OFF"]),
-  /** For quantity items: how many. Serialized units are always 1. */
-  quantity: z.number().int().positive().max(1_000_000).default(1),
+  /** For quantity items: how many (a part for an item counted in a measured unit, checked by the service). Serialized units are always 1. */
+  quantity: z.number().positive().max(1_000_000).default(1),
   /** For FOUND only: the location where it turned up. Left out, it goes back in stock at the destination. */
   foundLocationId: z.uuid().optional(),
   /** For FOUND only: what was scanned to prove it. The bottle's serial, or the box label for a bulk batch. Must match the missing item. */

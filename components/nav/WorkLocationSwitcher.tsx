@@ -74,20 +74,16 @@ export function WorkLocationSwitcher({ locations, value, currentName, canChoose,
 
   return (
     <div className={`flex flex-col gap-0.5 ${pending ? "opacity-60" : ""}`} aria-busy={pending}>
-      <div className="flex items-center gap-2">
-        <span title="Working at">
-          <MapPinIcon />
-        </span>
-        <div className="w-fit max-w-full">
-          <Select
-            name="workLocation"
-            ariaLabel="Working at"
-            value={picked}
-            placeholder="Choose where you work"
-            options={locations.map((l) => ({ value: l.id, label: l.name }))}
-            onChange={choose}
-          />
-        </div>
+      <div className="w-fit max-w-full">
+        <Select
+          name="workLocation"
+          ariaLabel="Working at"
+          value={picked}
+          placeholder="Choose where you work"
+          options={locations.map((l) => ({ value: l.id, label: l.name }))}
+          onChange={choose}
+          icon={<MapPinIcon />}
+        />
       </div>
       {error ? (
         <span role="alert" className="text-xs text-bad">

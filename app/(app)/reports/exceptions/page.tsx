@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { listIssueOverrides, listLedgerMismatches, listUnverifiedIssues } from "@/server/services/report.service";
 import { tableClass, tdClass, thClass } from "@/components/ui/styles";
 import { StatCard } from "@/components/ui/StatCard";
@@ -31,13 +32,7 @@ export default async function ExceptionsPage({
 
   return (
     <div className="flex flex-col gap-8">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Exceptions</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Things that went through but deserve a second look: issues whose payment could not be checked, supervisor
-          overrides, and any bottle whose state is not backed by the ledger.
-        </p>
-      </div>
+      <h1 className="sr-only">Exceptions</h1>
 
       <div className="grid gap-4 sm:grid-cols-3">
         <StatCard value={open.length} label="unverified payments, still active" tone={open.length > 0 ? "warn" : "ok"} />
@@ -55,10 +50,6 @@ export default async function ExceptionsPage({
             count: open.length,
             content: (
       <section className="overflow-x-auto rounded-xl border border-line bg-surface px-2 py-1">
-        <p className="mb-2 pt-2 text-sm text-zinc-500">
-          Until the EMR is connected the tracker cannot check payment, so these were issued without confirmation.
-          Check them against the cashier&apos;s records.
-        </p>
         <table className={tableClass}>
           <thead>
             <tr>
@@ -82,7 +73,7 @@ export default async function ExceptionsPage({
                   {u.patientType ? <span className="block text-xs text-zinc-500">{u.patientType.toLowerCase()}</span> : null}
                 </td>
                 <td className={tdClass}>
-                  {u.quantity > 1 ? `${u.quantity} x ` : ""}
+                  {u.quantity > 1 ? `${formatQuantity(u.quantity)} x ` : ""}
                   {u.itemName}
                   <span className="block font-mono text-xs text-zinc-500">
                     {parseSerial(u.itemRef) && u.quantity === 1 ? (
@@ -146,7 +137,7 @@ export default async function ExceptionsPage({
                 </td>
                 <td className={`${tdClass} font-mono`}>{o.patientHospitalNo ?? "-"}</td>
                 <td className={tdClass}>
-                  {o.quantity > 1 ? `${o.quantity} x ` : ""}
+                  {o.quantity > 1 ? `${formatQuantity(o.quantity)} x ` : ""}
                   {o.itemName}
                   <span className="block font-mono text-xs text-zinc-500">{o.itemRef}</span>
                 </td>
@@ -175,10 +166,6 @@ export default async function ExceptionsPage({
             count: mismatches.length,
             content: (
       <section className="overflow-x-auto rounded-xl border border-line bg-surface px-2 py-1">
-        <p className="mb-2 pt-2 text-sm text-zinc-500">
-          A bottle whose state differs from its latest event, or that has no events. This should always be empty; if it
-          is not, something changed stock without recording it.
-        </p>
         <table className={tableClass}>
           <thead>
             <tr>

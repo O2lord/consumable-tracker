@@ -11,7 +11,7 @@ type Props = (
 ) & {
   /** The button text. */
   label: string;
-  /** One label, shown as a plain text link next to a title. Several labels open the preview, where you choose which. */
+  /** One label, shown as a plain text link next to a title. Several labels show as a button. Both print the same way. */
   single?: boolean;
   /** Stack the actions in a narrow column, for a side panel. */
   stacked?: boolean;
@@ -19,9 +19,9 @@ type Props = (
 
 /**
  * Print buttons for one part of a delivery or batch. One label prints straight away: the PDF on a PC, or straight to
- * the USB printer on a phone or tablet (SmartPrint decides, so there is never a second button). Several labels open
- * the preview page, where you can print all of them or only some (the first 10 of 100, or labels 3-7), and which
- * does the same PC / phone switch. See docs/label-printing-setup.md.
+ * the USB printer on a phone or tablet (SmartPrint decides, so there is never a second button). Several labels print
+ * the same way: the PDF holds all of them and the browser's print window can pick which pages to print.
+ * See docs/label-printing-setup.md.
  */
 export function LabelButtons(props: Props) {
   const { label, single = false, stacked = false, only } = props;
@@ -48,24 +48,25 @@ export function LabelButtons(props: Props) {
     );
   }
 
-  // Several labels: the preview page, where you choose all of them or only some, then print.
-  const previewHref = `/api/labels?${q}&format=preview`;
+  // Several labels: the same normal print as one label (PDF on a PC, where the print window can pick pages).
+  const pdfHref = `/api/labels?${q}&format=pdf`;
+  const tsplHref = `/api/labels?${q}&format=tspl`;
 
   if (stacked) {
     return (
       <div className="flex flex-col gap-2">
-        <a href={previewHref} target="_blank" rel="noreferrer" className={`${linkButtonClass} justify-center`}>
+        <SmartPrint pdfHref={pdfHref} tsplHref={tsplHref} className={`${linkButtonClass} justify-center`}>
           {label}
-        </a>
+        </SmartPrint>
       </div>
     );
   }
 
   return (
     <div className="flex flex-wrap items-center gap-3">
-      <a href={previewHref} target="_blank" rel="noreferrer" className={primaryLinkButtonClass}>
+      <SmartPrint pdfHref={pdfHref} tsplHref={tsplHref} className={primaryLinkButtonClass}>
         {label}
-      </a>
+      </SmartPrint>
     </div>
   );
 }

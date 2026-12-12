@@ -11,6 +11,11 @@ export function parseRange(value: string | string[] | undefined): DashboardRange
   return (RANGE_OPTIONS as readonly number[]).includes(n) ? (n as DashboardRange) : DEFAULT_RANGE;
 }
 
+/** A day moved by `delta` calendar days (negative for earlier), as YYYY-MM-DD. */
+export function shiftDay(day: string, delta: number): string {
+  return isoDay(new Date(Date.parse(`${day}T00:00:00.000Z`) + delta * DAY_MS));
+}
+
 /** The longest custom range the dashboard will chart, in days. */
 export const MAX_CUSTOM_DAYS = 366;
 

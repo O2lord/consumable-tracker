@@ -1,10 +1,11 @@
 import "server-only";
-import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/client";
 import {
   batches,
   investigationImports,
+  issueRegisterEntries,
   itemTypes,
   links,
   locations,
@@ -24,9 +25,13 @@ import { isPackUnit, perTestUnit } from "../../lib/pack-size";
 import { matchTest } from "../../lib/test-match";
 import { isValidMrn, normalizeMrn, normalizeReference, referenceFormatProblem } from "../../lib/reference-formats";
 import { parseSerial } from "../../lib/serial";
+import { registerPatientSchema } from "../../types/issue";
+import { registerLocationText } from "../../lib/register-location";
 import { mrnBlindIndex } from "../security/field-crypto";
 import { issueForTest, issueUnit, type IssueForTestResult, type IssueUnitResult } from "./issue.service";
 import { getBottleReport } from "./report.service";
+import { listCustodyHistory, listReturnRequestsForUnit } from "./handoff.service";
+import { setCollectionSpecimen } from "./register.service";
 
 // Backs the Chrome extension (a side panel on the staff portal). The extension reads the open
 // investigation off the portal page and sends only what the tracker needs: the investigation number,
@@ -52,6 +57,12 @@ export const portalIssueSchema = z
   locationId: z.uuid().optional(),
   override: z.object({ reason: z.string().trim().min(3, "A reason is required for an override").max(500) }).optional(),
   /**
+   * The patient's name, sex, age, phone and ward for the issue register, read by the extension from the patient
+   * response the portal already loads (docs/registers.md, step 5). Optional until the extension sends it; without it
+   * no issue register row is written for the bottle.
+   */
+  patient: registerPatientSchema.optional(),
+  /**
    * Other investigations of the same patient (same invoice) that this bottle also serves. Each is checked
    * like the main one: the test must be in the catalog, and the Issue rules check the container and payment.
    */
@@ -75,7 +86,7 @@ export const portalIssueSchema = z
     .array(
       z.object({
         itemTypeId: z.uuid(),
-        quantity: z.number().int().min(1).max(10000),
+        quantity: z.number().positive().max(10000),
         /** The scanned PK label of the pack the pieces come from (pack items only). Optional. */
         packCode: z.string().trim().max(40).optional(),
       }),
@@ -92,6 +103,11 @@ export const portalReturnSchema = z.object({
   reasonCode: text(40).optional(),
   note: text(500).optional(),
   locationId: z.uuid().optional(),
+  // Collection register (only used for USED): what the collector confirmed or corrected in the panel. Blank keeps
+  // the default (the issue row's value, or the bottle's container type for the specimen).
+  patientLocation: text(120).optional(),
+  patientPhone: text(30).optional(),
+  specimen: text(60).optional(),
 });
 export type PortalReturnInput = z.infer<typeof portalReturnSchema>;
 
@@ -120,15 +136,14 @@ export interface PanelStandardItem {
 }
 
 /**
- * The bulk items one run of a test normally uses, for the panel to pre-fill. `confirmed` is false while the lab
- * has not confirmed the list yet (display only: it blocks nothing). Serialized items are never listed here.
+ * The bulk items one run of a test normally uses, for the panel to pre-fill. Serialized items are never listed here.
  */
-export async function standardItemsForTest(testCode: string): Promise<{ items: PanelStandardItem[]; confirmed: boolean }> {
+export async function standardItemsForTest(testCode: string): Promise<{ items: PanelStandardItem[] }> {
   const [test] = await db()
-    .select({ id: testCatalog.id, confirmed: testCatalog.consumptionConfirmed })
+    .select({ id: testCatalog.id })
     .from(testCatalog)
     .where(and(eq(testCatalog.code, testCode), eq(testCatalog.active, true)));
-  if (!test) return { items: [], confirmed: false };
+  if (!test) return { items: [] };
   const rows = await db()
     .select({
       itemTypeId: itemTypes.id,
@@ -154,7 +169,7 @@ export async function standardItemsForTest(testCode: string): Promise<{ items: P
     unitOfMeasure: perTestUnit(r.unitOfMeasure, packSize),
     packItem: isPackUnit(r.unitOfMeasure) && packSize > 1,
   }));
-  return { items, confirmed: test.confirmed };
+  return { items };
 }
 
 /** Issue a bottle to the investigation open on the portal. */
@@ -239,6 +254,7 @@ export async function issueFromPortal(
             collectorName,
             locationId: input.locationId,
             override: input.override,
+            registerPatient: input.patient,
             source: "extension",
           },
           actor,
@@ -402,6 +418,11 @@ export const portalSyncSchema = z.object({
   startedBy: text(120).optional(),
   preparedBy: text(120).optional(),
   verifiedBy: text(120).optional(),
+  /**
+   * The specimen type the portal shows once the test is started ("Blood"). Fills in a blank specimen on the collection
+   * register rows of this investigation; never overwrites one a collector typed.
+   */
+  specimen: text(60).optional(),
 });
 export type PortalSyncInput = z.infer<typeof portalSyncSchema>;
 
@@ -588,6 +609,11 @@ export async function recordPortalInvestigation(input: PortalSyncInput, actor: A
     throw new PatientMismatchError(`${ref} is recorded for a different patient than ${mrn}, so nothing was saved`);
   }
 
+  // The portal only knows the specimen once the test is started. Copy it onto the collection register rows now, even
+  // when nothing else about the investigation changed, so a row collected earlier gets it on the next sync.
+  const specimen = cleanName(input.specimen);
+  if (specimen) await setCollectionSpecimen(conn, ref, specimen);
+
   const nextStatus = status ?? existing.status;
   const nextInvoice = invoice ?? existing.invoiceNumber;
   const nextDestination = destination ?? existing.destination;
@@ -684,6 +710,20 @@ export interface PanelUnit {
   locationName: string;
   /** What the bottle is currently linked to (empty unless it is issued). */
   references: { type: string; ref: string; testCode: string | null; mrn: string | null }[];
+  /**
+   * For an issued bottle: what the collection register row would start with, taken from the bottle's latest issue
+   * register row, so the collector can confirm the patient and correct the location, phone and specimen before
+   * saving. Null when the bottle is not issued, or has no issue row (issued before the registers went live): the
+   * collector can still type a location, phone and specimen. Shown in the panel only; never stored by the extension.
+   */
+  collection: {
+    patientName: string | null;
+    sex: string | null;
+    ageText: string | null;
+    phone: string | null;
+    location: string | null;
+    specimen: string | null;
+  } | null;
 }
 
 /** One bottle for the side panel: its state, container and what it is linked to right now. Null if unknown. */
@@ -720,6 +760,26 @@ export async function unitForPanel(serialInput: string): Promise<PanelUnit | nul
     .where(and(eq(links.unitId, unit.id), isNull(links.clearedAt)))
     .orderBy(asc(links.createdAt));
 
+  let collection: PanelUnit["collection"] = null;
+  if (unit.state === "ISSUED") {
+    const [issue] = await conn
+      .select()
+      .from(issueRegisterEntries)
+      .where(eq(issueRegisterEntries.unitId, unit.id))
+      .orderBy(desc(issueRegisterEntries.issuedAt))
+      .limit(1);
+    collection = {
+      patientName: issue?.patientName ?? null,
+      sex: issue?.sex ?? null,
+      ageText: issue?.ageText ?? null,
+      phone: issue?.patientPhone ?? null,
+      // The same default the collection row uses (recordCollection): the ward and bed, else the context.
+      location: issue ? registerLocationText(issue.patientLocation, issue.patientContext) : null,
+      // Blank until the test is started on the portal: the extension then fills it in (setCollectionSpecimen).
+      specimen: null,
+    };
+  }
+
   return {
     serial: unit.serial,
     state: unit.state,
@@ -729,6 +789,7 @@ export async function unitForPanel(serialInput: string): Promise<PanelUnit | nul
     locationId: unit.locationId,
     locationName: unit.locationName,
     references: active,
+    collection,
   };
 }
 
@@ -823,6 +884,12 @@ export interface PanelJourneyStep {
   transferCode: string | null;
   reasonCode: string | null;
   note: string | null;
+  /** Hand-off and return-request lines (Sent on, Received, Taken back, Asked for it back ...), which are not stock events. Null for a stock event. */
+  label: string | null;
+  /** Extra text for the line (day code, waiting to be confirmed, note). */
+  details: string | null;
+  /** A hand-off line: locationName is "From -> To" and the line reads "From -> To by Person". */
+  moved: boolean;
 }
 
 export interface PanelBottle {
@@ -911,6 +978,110 @@ export async function bottleForPanel(serialInput: string): Promise<PanelBottle |
     };
   });
 
+  const [custody, returnRequests] = await Promise.all([listCustodyHistory(report.unit.id, conn), listReturnRequestsForUnit(report.unit.id, conn)]);
+
+  const stockSteps: PanelJourneyStep[] = report.history.map((h) => ({
+    type: h.type,
+    fromState: h.fromState,
+    toState: h.toState,
+    at: h.occurredAt,
+    locationName: h.locationName,
+    userName: h.userName,
+    transferCode: h.transferCode,
+    reasonCode: h.reasonCode,
+    note: h.note,
+    label: null,
+    details: null,
+    moved: false,
+  }));
+
+  // The same hand-off and return-request lines as the tracker's Bottle history page, so both tell the same story.
+  const extra = (s: Partial<PanelJourneyStep> & Pick<PanelJourneyStep, "type" | "at" | "label" | "locationName" | "userName">): PanelJourneyStep => ({
+    fromState: null,
+    toState: null,
+    transferCode: null,
+    reasonCode: null,
+    note: null,
+    details: null,
+    moved: false,
+    ...s,
+  });
+  const handoffSteps: PanelJourneyStep[] = [];
+  for (const c of custody) {
+    handoffSteps.push(
+      extra({
+        type: "HANDOFF_SENT",
+        at: c.sentAt,
+        label: "Sent on",
+        locationName: `${c.fromLocationName} -> ${c.toLocationName}`,
+        userName: c.sentByName,
+        moved: true,
+        details:
+          [`day code ${c.fromDayCode}`, c.status === "SENT" ? "waiting to be confirmed" : "", c.note ? `note: ${c.note}` : ""].filter(Boolean).join(", ") || null,
+      }),
+    );
+    if (c.status === "CONFIRMED" && c.confirmedAt) {
+      handoffSteps.push(
+        extra({
+          type: "HANDOFF_CONFIRMED",
+          at: c.confirmedAt,
+          label: "Received",
+          locationName: c.toLocationName,
+          userName: c.confirmedByName ?? "-",
+          details: c.toDayCode ? `day code ${c.toDayCode}` : null,
+        }),
+      );
+    }
+    if (c.status === "CANCELLED" && c.cancelledAt) {
+      handoffSteps.push(
+        extra({
+          type: "HANDOFF_CANCELLED",
+          at: c.cancelledAt,
+          label: "Taken back",
+          locationName: `${c.fromLocationName} -> ${c.toLocationName}`,
+          userName: "-",
+          moved: true,
+        }),
+      );
+    }
+  }
+  for (const q of returnRequests) {
+    handoffSteps.push(
+      extra({
+        type: "RETURN_REQUESTED",
+        at: q.requestedAt,
+        label: "Asked for it back",
+        locationName: q.requesterLocationName,
+        userName: q.requestedByName,
+        details: [`asked ${q.holderLocationName} to send it back`, q.note ? `note: ${q.note}` : ""].filter(Boolean).join(", "),
+      }),
+    );
+    if (q.status === "DECLINED" && q.resolvedAt) {
+      handoffSteps.push(
+        extra({
+          type: "RETURN_DECLINED",
+          at: q.resolvedAt,
+          label: "Return declined",
+          locationName: q.holderLocationName,
+          userName: q.resolvedByName ?? "-",
+          details: "kept the bottle",
+        }),
+      );
+    }
+    if (q.status === "WITHDRAWN" && q.resolvedAt) {
+      handoffSteps.push(
+        extra({
+          type: "RETURN_WITHDRAWN",
+          at: q.resolvedAt,
+          label: "Request withdrawn",
+          locationName: q.requesterLocationName,
+          userName: q.resolvedByName ?? "-",
+          details: `no longer asking ${q.holderLocationName}`,
+        }),
+      );
+    }
+  }
+
   return {
     unit: {
       serial: report.unit.serial,
@@ -922,17 +1093,7 @@ export async function bottleForPanel(serialInput: string): Promise<PanelBottle |
       locationName: report.unit.locationName,
     },
     tests,
-    journey: report.history.map((h) => ({
-      type: h.type,
-      fromState: h.fromState,
-      toState: h.toState,
-      at: h.occurredAt,
-      locationName: h.locationName,
-      userName: h.userName,
-      transferCode: h.transferCode,
-      reasonCode: h.reasonCode,
-      note: h.note,
-    })),
+    journey: [...stockSteps, ...handoffSteps].sort((a, b) => a.at.getTime() - b.at.getTime()),
   };
 }
 

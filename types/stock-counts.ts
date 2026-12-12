@@ -7,8 +7,9 @@ import { PAR_QUANTITY_MAX } from "../server/domain/types";
 export const parRowSchema = z
   .object({
     itemTypeId: z.uuid(),
-    target: z.number().int("Enter a whole number").min(1, "The target must be at least 1").max(PAR_QUANTITY_MAX).nullable(),
-    minimum: z.number().int("Enter a whole number").min(0).max(PAR_QUANTITY_MAX),
+    // Whole or part: the service checks it against the item's unit (parts only for litre, mL, kg and the like).
+    target: z.number().positive("The target must be above 0").max(PAR_QUANTITY_MAX).nullable(),
+    minimum: z.number().min(0, "The minimum cannot be negative").max(PAR_QUANTITY_MAX),
   })
   .refine((v) => v.target === null || v.minimum <= v.target, {
     message: "The minimum cannot be higher than the target",
@@ -40,7 +41,8 @@ export const submitCountSchema = z.object({
       z
         .object({
           batchId: z.uuid(),
-          counted: z.number().int("Enter a whole number").min(0, "A count cannot be negative").max(10_000_000).nullish(),
+          // Whole or part: the service checks it against the batch's unit. Loose pieces below are always whole.
+          counted: z.number().min(0, "A count cannot be negative").max(10_000_000).nullish(),
           countedPieces: z
             .number()
             .int("Enter a whole number")

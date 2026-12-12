@@ -92,6 +92,12 @@ interface DatePickerProps {
   onChange?: (value: string) => void;
   /** Line the calendar's right edge up with the field's, for a field that sits against the right side of the page. */
   alignRight?: boolean;
+  /** Days (YYYY-MM-DD) to mark with a dot, for example the days that have entries. Shows a small key under the grid. */
+  markedDays?: readonly string[];
+  /** What the dot means, for the key and the screen reader. */
+  markLabel?: string;
+  /** Called when the calendar opens and whenever the month on show changes, so a page can load that month's marks. */
+  onViewChange?: (view: { year: number; month: number }) => void;
 }
 
 /**
@@ -109,6 +115,9 @@ export function DatePicker({
   wrapperClassName,
   onChange,
   alignRight,
+  markedDays,
+  markLabel = "Has entries",
+  onViewChange,
 }: DatePickerProps) {
   const [value, setValue] = useState(defaultValue);
   const [open, setOpen] = useState(false);
@@ -124,12 +133,14 @@ export function DatePicker({
     const p = parseIso(value) ?? parseIso(today)!;
     setView({ y: p.y, m: p.m });
     setOpen(true);
+    onViewChange?.({ year: p.y, month: p.m });
   };
-  const shiftMonth = (delta: number) =>
-    setView(({ y, m }) => {
-      const t = y * 12 + m + delta;
-      return { y: Math.floor(t / 12), m: ((t % 12) + 12) % 12 };
-    });
+  const shiftMonth = (delta: number) => {
+    const t = view.y * 12 + view.m + delta;
+    const next = { y: Math.floor(t / 12), m: ((t % 12) + 12) % 12 };
+    setView(next);
+    onViewChange?.({ year: next.y, month: next.m });
+  };
   const isDisabled = (iso: string) => Boolean((min && iso < min) || (max && iso > max));
   const pick = (iso: string) => {
     if (isDisabled(iso)) return;
@@ -159,6 +170,7 @@ export function DatePicker({
   ];
 
   const shown = formatShown(value);
+  const marked = new Set(markedDays ?? []);
 
   return (
     <div ref={ref} className={`relative ${wrapperClassName ?? "w-44"}`} onKeyDown={onKeyDown}>
@@ -210,14 +222,16 @@ export function DatePicker({
                 const iso = toIso(view.y, view.m, day);
                 const selected = iso === value;
                 const disabled = isDisabled(iso);
+                const hasMark = marked.has(iso);
                 return (
                   <button
                     key={iso}
                     type="button"
                     disabled={disabled}
                     aria-pressed={selected}
+                    aria-label={hasMark ? `${day}, ${markLabel.toLowerCase()}` : undefined}
                     onClick={() => pick(iso)}
-                    className={`mx-auto h-8 w-8 rounded-lg ${
+                    className={`relative mx-auto h-8 w-8 rounded-lg ${
                       selected
                         ? "bg-brand font-semibold text-brand-ink"
                         : iso === today
@@ -226,10 +240,22 @@ export function DatePicker({
                     } ${disabled ? "cursor-not-allowed opacity-40 hover:bg-transparent" : ""}`}
                   >
                     {day}
+                    {hasMark ? (
+                      <span
+                        aria-hidden
+                        className={`absolute bottom-0.5 left-1/2 h-1.5 w-1.5 -translate-x-1/2 rounded-full ${selected ? "bg-brand-ink" : "bg-brand"}`}
+                      />
+                    ) : null}
                   </button>
                 );
               })}
             </div>
+            {markedDays ? (
+              <p className="mt-2 flex items-center gap-1.5 text-xs text-muted">
+                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-brand" />
+                {markLabel}
+              </p>
+            ) : null}
             <div className="mt-2 flex items-center justify-between border-t border-line pt-2 text-sm">
               {required ? (
                 <span />

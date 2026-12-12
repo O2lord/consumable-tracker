@@ -2,15 +2,21 @@ import { afterEach, describe, expect, it } from "vitest";
 import { USER_ROLES } from "@/server/domain/types";
 import {
   DEFAULT_ROLES,
+  MENU_PERMISSIONS,
   NAV_ITEMS,
   PERMISSIONS,
   PERMISSION_GROUPS,
+  PERMISSION_MODULES,
   ROLE_PERMISSIONS,
   can,
+  canOpenPath,
   canWorkAtAnyLocation,
+  landingPathFor,
   navFor,
   registerRole,
   resetRoleRegistry,
+  sidebarFor,
+  transferAccessFor,
   worksAtOwnLocationOnly,
 } from "@/server/auth/permissions";
 
@@ -54,6 +60,19 @@ describe("permissions", () => {
     }
   });
 
+  it("splits seeing from doing on the Store pages", () => {
+    // Whoever records deliveries can also view them; the distributor and the auditor do neither.
+    for (const role of ["STORE_KEEPER", "SUPERVISOR", "ADMIN"] as const) {
+      expect(can(role, "stock_in")).toBe(true);
+      expect(can(role, "view_stock_in")).toBe(true);
+    }
+    for (const role of ["DISTRIBUTOR", "AUDITOR"] as const) expect(can(role, "view_stock_in")).toBe(false);
+    // Everyone who could open the request pages before still can; the auditor only reads.
+    for (const role of ["STORE_KEEPER", "DISTRIBUTOR", "SUPERVISOR", "AUDITOR", "ADMIN"] as const) {
+      expect(can(role, "view_requests")).toBe(true);
+    }
+  });
+
   it("limits administration to the admin, except target stock which the supervisor also manages", () => {
     const manage = PERMISSIONS.filter((p) => p.startsWith("manage_"));
     expect(manage.length).toBeGreaterThan(0);
@@ -78,6 +97,25 @@ describe("permissions", () => {
       expect(can("SUPERVISOR", p)).toBe(true);
       expect(can("ADMIN", p)).toBe(true);
     }
+  });
+
+  it("keeps the registers, which show patient names, to the supervisor and the admin", () => {
+    expect(can("SUPERVISOR", "view_registers")).toBe(true);
+    expect(can("ADMIN", "view_registers")).toBe(true);
+    for (const role of ["STORE_KEEPER", "DISTRIBUTOR", "AUDITOR"] as const) {
+      expect(can(role, "view_registers")).toBe(false);
+    }
+  });
+
+  it("shows each role only the parts of the Transfers page it may use", () => {
+    const all = { outgoing: true, requests: true, incoming: true };
+    expect(transferAccessFor("ADMIN")).toEqual(all);
+    expect(transferAccessFor("SUPERVISOR")).toEqual(all);
+    // A lab asks for stock and receives it, but does not dispatch.
+    expect(transferAccessFor("DISTRIBUTOR")).toEqual({ outgoing: false, requests: true, incoming: true });
+    // The auditor can only read requests.
+    expect(transferAccessFor("AUDITOR")).toEqual({ outgoing: false, requests: true, incoming: false });
+    expect(transferAccessFor("NO_SUCH_ROLE")).toEqual({ outgoing: false, requests: false, incoming: false });
   });
 
   it("shows the dashboard link to every role", () => {
@@ -110,6 +148,99 @@ describe("editable roles", () => {
   it("lists every permission on the Roles screen exactly once", () => {
     const shown = PERMISSION_GROUPS.flatMap((g) => g.items.map((i) => i.permission));
     expect([...shown].sort()).toEqual([...PERMISSIONS].sort());
+    // The cards the picker draws hold the same permissions, plus each module's section tick.
+    const inCards = PERMISSION_MODULES.flatMap((m) => m.cards.flatMap((c) => c.items.map((i) => i.permission)));
+    const sections = PERMISSION_MODULES.flatMap((m) => (m.section ? [m.section] : []));
+    expect([...inCards, ...sections].sort()).toEqual([...PERMISSIONS].sort());
+  });
+
+  it("only makes a permission select ones that exist, in the same module", () => {
+    const where = new Map<string, string>();
+    for (const m of PERMISSION_MODULES) for (const c of m.cards) for (const i of c.items) where.set(i.permission, m.title);
+    for (const m of PERMISSION_MODULES) {
+      for (const c of m.cards) {
+        for (const i of c.items) {
+          for (const also of i.also ?? []) {
+            expect(where.get(also)).toBe(m.title);
+            expect(also).not.toBe(i.permission);
+          }
+        }
+      }
+    }
+  });
+
+  it("starts each Store card with the page's own menu tick", () => {
+    const store = PERMISSION_MODULES.find((m) => m.title === "Store");
+    expect(store?.section).toBe("section_store");
+    expect(store?.cards.length).toBeGreaterThan(0);
+    for (const card of store?.cards ?? []) expect(card.items[0]?.permission.startsWith("page_")).toBe(true);
+  });
+
+  it("starts each Outlet and Lab card with the page's own menu tick", () => {
+    for (const title of ["Outlet", "Lab"]) {
+      const module = PERMISSION_MODULES.find((m) => m.title === title);
+      expect(module?.cards.length).toBeGreaterThan(0);
+      for (const card of module?.cards ?? []) expect(card.items[0]?.permission.startsWith("page_")).toBe(true);
+    }
+  });
+
+  it("gives every Reports and Admin page its own card that starts with its menu tick", () => {
+    for (const title of ["Reports", "Admin"]) {
+      const module = PERMISSION_MODULES.find((m) => m.title === title);
+      expect(module?.section).toBe(title === "Reports" ? "section_reports" : "section_admin");
+      // The Reports module opens with a card for the data permissions every report page shares.
+      const pages = (module?.cards ?? []).filter((c) => c.title !== "All reports");
+      expect(pages.length).toBeGreaterThan(0);
+      for (const card of pages) expect(card.items[0]?.permission.startsWith("page_")).toBe(true);
+    }
+  });
+
+  it("splits cancelling a transfer and the hand-offs from dispatching and returning", () => {
+    for (const role of ["STORE_KEEPER", "SUPERVISOR", "ADMIN"] as const) expect(can(role, "cancel_transfer")).toBe(true);
+    for (const role of ["DISTRIBUTOR", "AUDITOR"] as const) expect(can(role, "cancel_transfer")).toBe(false);
+    for (const role of ["DISTRIBUTOR", "SUPERVISOR", "ADMIN"] as const) expect(can(role, "manage_handoffs")).toBe(true);
+    for (const role of ["STORE_KEEPER", "AUDITOR"] as const) expect(can(role, "manage_handoffs")).toBe(false);
+  });
+
+  it("opens the lab dashboard with its own permission, which the built-in lab roles hold", () => {
+    expect(can("DISTRIBUTOR", "view_lab_dashboard")).toBe(true);
+    expect(can("SUPERVISOR", "view_lab_dashboard")).toBe(true);
+    expect(can("AUDITOR", "view_lab_dashboard")).toBe(false);
+    registerRole("RESULTS_ONLY", [...MENU_PERMISSIONS, "view_dashboard", "record_results"]);
+    expect(navFor("RESULTS_ONLY").map((i) => i.href)).not.toContain("/lab/dashboard");
+  });
+
+  it("splits viewing from doing on the transfer, return, worksheet, item type and test catalog pages", () => {
+    // Whoever could do these before can still see them: the built-in roles that hold the action hold the view too.
+    const pairs = [
+      ["view_transfers", "dispatch"],
+      ["view_returns", "return"],
+      ["view_worksheets", "record_results"],
+      ["view_item_types", "manage_item_types"],
+      ["view_test_catalog", "manage_test_catalog"],
+      ["view_users", "manage_users"],
+      ["view_roles", "manage_roles"],
+      ["view_locations", "manage_locations"],
+      ["view_par_levels", "manage_par_levels"],
+      ["view_void_reasons", "manage_void_reasons"],
+      ["view_policies", "manage_policies"],
+    ] as const;
+    for (const [view, act] of pairs) {
+      for (const role of USER_ROLES) if (can(role, act)) expect(can(role, view)).toBe(true);
+    }
+    // The auditor sees none of them, as before.
+    for (const [view] of pairs) expect(can("AUDITOR", view)).toBe(false);
+
+    // A role with only the view permission and the menu ticks reaches the page but not the action.
+    registerRole("VIEWER", [...MENU_PERMISSIONS, "view_dashboard", "view_transfers", "view_returns", "view_worksheets", "view_item_types", "view_test_catalog"]);
+    const links = navFor("VIEWER").map((i) => i.href);
+    for (const href of ["/store/transfers", "/lab/usage/return", "/lab/worksheets", "/lab/item-types", "/lab/test-catalog"]) {
+      expect(links).toContain(href);
+    }
+    for (const act of ["dispatch", "return", "record_results", "manage_item_types", "manage_test_catalog"] as const) {
+      expect(can("VIEWER", act)).toBe(false);
+    }
+    expect(transferAccessFor("VIEWER")).toEqual({ outgoing: true, requests: false, incoming: false });
   });
 
   it("keeps the seeded role list in step with the built-in permission sets", () => {
@@ -125,13 +256,13 @@ describe("editable roles", () => {
   });
 
   it("uses what was registered for a custom role", () => {
-    registerRole("LAB_LEAD", ["view_dashboard", "issue", "void", "work_any_location"]);
+    registerRole("LAB_LEAD", ["view_dashboard", "issue", "void", "work_any_location", ...MENU_PERMISSIONS]);
     expect(can("LAB_LEAD", "issue")).toBe(true);
     expect(can("LAB_LEAD", "void")).toBe(true);
     expect(can("LAB_LEAD", "stock_in")).toBe(false);
     expect(canWorkAtAnyLocation("LAB_LEAD")).toBe(true);
     expect(worksAtOwnLocationOnly("LAB_LEAD")).toBe(false);
-    expect(navFor("LAB_LEAD").map((i) => i.href)).toEqual(["/dashboard", "/distribution/issue", "/distribution/void"]);
+    expect(navFor("LAB_LEAD").map((i) => i.href)).toEqual(["/dashboard", "/lab/usage/issue", "/lab/usage/void"]);
   });
 
   it("limits a custom role to its home location unless it may work anywhere", () => {
@@ -152,5 +283,143 @@ describe("editable roles", () => {
     registerRole("ODD", ["view_dashboard", "fly_a_kite"]);
     expect(can("ODD", "view_dashboard")).toBe(true);
     expect(can("ODD", "fly_a_kite" as never)).toBe(false);
+  });
+});
+
+describe("menu settings", () => {
+  afterEach(() => resetRoleRegistry());
+
+  const withMenus = (...perms: string[]) => [...perms, ...MENU_PERMISSIONS];
+  const without = (...hidden: string[]) => withMenus("view_dashboard", "issue", "view_reports").filter((p) => !hidden.includes(p));
+
+  it("keeps every built-in role's sidebar as it was, because they hold every menu permission", () => {
+    for (const role of USER_ROLES) {
+      for (const p of MENU_PERMISSIONS) expect(can(role, p)).toBe(true);
+    }
+  });
+
+  it("hides a whole section when the role does not have it", () => {
+    registerRole("NO_REPORTS", without("section_reports"));
+    expect(navFor("NO_REPORTS").map((i) => i.href)).not.toContain("/reports/outstanding");
+    expect(navFor("NO_REPORTS").map((i) => i.href)).toContain("/dashboard");
+  });
+
+  it("hides one page inside a section without hiding the rest", () => {
+    registerRole("NO_DASHBOARD", without("page_dashboard"));
+    const hrefs = navFor("NO_DASHBOARD").map((i) => i.href);
+    expect(hrefs).not.toContain("/dashboard");
+    expect(hrefs).toContain("/lab/usage/issue");
+  });
+
+  it("never grants an action: a ticked page without the action permission shows nothing", () => {
+    registerRole("MENU_ONLY", MENU_PERMISSIONS);
+    expect(navFor("MENU_ONLY")).toEqual([]);
+  });
+
+  it("moves Usage and Registers from Lab to Outlet when working at an outlet", () => {
+    registerRole("OUTLET_ONLY", without("section_lab"));
+    // At a store Usage sits in Lab, which this role cannot see; at an outlet it sits in Outlet, which it can.
+    expect(navFor("OUTLET_ONLY").map((i) => i.href)).not.toContain("/lab/usage/issue");
+    expect(navFor("OUTLET_ONLY", { atOutlet: true }).map((i) => i.href)).toContain("/lab/usage/issue");
+    registerRole("NO_OUTLET", without("section_outlet"));
+    expect(navFor("NO_OUTLET", { atOutlet: true }).map((i) => i.href)).not.toContain("/dashboard");
+  });
+
+  it("shows an any-location role both Store and Outlet at a store, with no page listed twice", () => {
+    registerRole("ANY_LOC", [...MENU_PERMISSIONS, ...ROLE_PERMISSIONS.SUPERVISOR]);
+    const entries = sidebarFor("ANY_LOC", { atOutlet: false });
+    const hrefs = entries.map((e) => e.href);
+    expect(new Set(hrefs).size).toBe(hrefs.length);
+    const section = (href: string) => entries.find((e) => e.href === href)?.section;
+    expect(section("/dashboard")).toBe("store");
+    expect(section("/store/stock-in")).toBe("store");
+    for (const href of ["/lab/usage/issue", "/lab/usage/used", "/lab/usage/return", "/lab/usage/void", "/lab/registers"]) {
+      expect(section(href)).toBe("outlet");
+    }
+    expect(section("/lab/conversion")).toBe("lab");
+  });
+
+  it("shows an any-location role working at an outlet the Outlet pages, with Stock in still under Store", () => {
+    registerRole("ANY_LOC", [...MENU_PERMISSIONS, ...ROLE_PERMISSIONS.SUPERVISOR]);
+    const entries = sidebarFor("ANY_LOC", { atOutlet: true });
+    const section = (href: string) => entries.find((e) => e.href === href)?.section;
+    expect(section("/dashboard")).toBe("outlet");
+    expect(section("/store/stock")).toBe("outlet");
+    expect(section("/lab/usage/issue")).toBe("outlet");
+    expect(section("/store/stock-in")).toBe("store");
+  });
+
+  it("shows the admin every link under both Store and Outlet, whichever location is chosen", () => {
+    for (const atOutlet of [false, true]) {
+      const entries = sidebarFor("ADMIN", { atOutlet });
+      const has = (href: string, section: string) => entries.some((e) => e.href === href && e.section === section);
+      for (const href of ["/dashboard", "/store/transfers", "/store/requests", "/store/receive", "/store/stock", "/store/label-check"]) {
+        expect(has(href, "store")).toBe(true);
+        expect(has(href, "outlet")).toBe(true);
+      }
+      expect(has("/store/stock-in", "store")).toBe(true);
+      for (const href of ["/lab/usage/issue", "/lab/usage/used", "/lab/usage/return", "/lab/usage/void", "/lab/registers"]) {
+        expect(has(href, "outlet")).toBe(true);
+      }
+      for (const item of NAV_ITEMS) expect(entries.some((e) => e.href === item.href)).toBe(true);
+    }
+  });
+
+  it("keeps Store or Outlet to where a role without any-location access is working", () => {
+    expect(sidebarFor("DISTRIBUTOR", { atOutlet: false }).find((e) => e.href === "/dashboard")?.section).toBe("store");
+    const atOutlet = sidebarFor("DISTRIBUTOR", { atOutlet: true });
+    expect(atOutlet.find((e) => e.href === "/dashboard")?.section).toBe("outlet");
+    expect(atOutlet.map((e) => e.href)).not.toContain("/store/stock-in");
+  });
+
+  it("opens a page for an any-location role when either view shows it", () => {
+    registerRole("OUTLET_LEAD", [...without("section_lab"), "work_any_location"]);
+    // Usage sits in Outlet for this role at a store too, so its page is open even though Lab is switched off.
+    expect(canOpenPath("OUTLET_LEAD", "/lab/usage/issue", false)).toBe(true);
+    expect(sidebarFor("OUTLET_LEAD", { atOutlet: false }).find((e) => e.href === "/lab/usage/issue")?.section).toBe("outlet");
+  });
+
+  it("closes a page that is switched off even when its address is typed in", () => {
+    registerRole("NO_USAGE", without("page_issue"));
+    expect(canOpenPath("NO_USAGE", "/lab/usage/issue")).toBe(false);
+    expect(canOpenPath("NO_USAGE", "/lab/usage/issue/ABC123")).toBe(false);
+    expect(canOpenPath("NO_USAGE", "/dashboard")).toBe(true);
+    // A page that is not in the sidebar keeps its own checks.
+    expect(canOpenPath("NO_USAGE", "/profile")).toBe(true);
+  });
+
+  it("lands a person on a page they can see", () => {
+    registerRole("NO_DASH", without("page_dashboard"));
+    // This role holds issue and view_reports, but not view_requests, so the first page it can see is Issue.
+    expect(landingPathFor("NO_DASH")).toBe("/lab/usage/issue");
+    expect(landingPathFor("NO_SUCH_ROLE")).toBe("/profile");
+  });
+
+  it("lists Transfers in the Lab section too, for anyone who may send, ask for or receive stock", () => {
+    registerRole("LAB_RECEIVER", withMenus("view_dashboard", "receive"));
+    const entry = sidebarFor("LAB_RECEIVER", { atOutlet: true }).find((e) => e.href === "/lab/transfers");
+    expect(entry?.section).toBe("lab");
+    // It follows the Lab section's tick: a role without it does not see the link.
+    registerRole("NO_LAB", without("section_lab").concat("receive"));
+    expect(navFor("NO_LAB", { atOutlet: true }).map((i) => i.href)).not.toContain("/lab/transfers");
+    // It also has its own page tick (Admin > Roles > Lab > Transfers): without it the link is hidden and the page closed.
+    registerRole("NO_LAB_TRANSFERS", without("page_lab_transfers").concat("receive"));
+    expect(navFor("NO_LAB_TRANSFERS", { atOutlet: true }).map((i) => i.href)).not.toContain("/lab/transfers");
+    expect(canOpenPath("NO_LAB_TRANSFERS", "/lab/transfers", true)).toBe(false);
+    expect(canOpenPath("LAB_RECEIVER", "/lab/transfers", true)).toBe(true);
+    // A role that can do none of the three jobs does not get it.
+    registerRole("NO_TRANSFER_JOBS", withMenus("view_dashboard", "issue"));
+    expect(navFor("NO_TRANSFER_JOBS").map((i) => i.href)).not.toContain("/lab/transfers");
+  });
+
+  it("shows Requests and Stock in only to a role that may view them", () => {
+    registerRole("READS_REQUESTS", withMenus("view_dashboard", "view_requests"));
+    expect(navFor("READS_REQUESTS").map((i) => i.href)).toEqual(["/dashboard", "/store/requests", "/lab/transfers"]);
+    registerRole("READS_DELIVERIES", withMenus("view_dashboard", "view_stock_in"));
+    expect(navFor("READS_DELIVERIES").map((i) => i.href)).toEqual(["/dashboard", "/store/stock-in"]);
+    // Report readers no longer get the request pages just for holding view_reports.
+    registerRole("REPORTS_ONLY", withMenus("view_dashboard", "view_reports"));
+    expect(navFor("REPORTS_ONLY").map((i) => i.href)).not.toContain("/store/requests");
+    expect(transferAccessFor("REPORTS_ONLY").requests).toBe(false);
   });
 });

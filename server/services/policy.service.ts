@@ -5,7 +5,10 @@ import { db } from "../db/client";
 import { isUniqueViolation } from "../db/errors";
 import { issuePolicies, itemTypes, testCatalog, testStandardItems } from "../db/schema";
 import { NotFoundError, ValidationError } from "../domain/errors";
+import { resolveLabIds } from "./catalog.service";
 import { cleanAlternates } from "../../lib/containers";
+import { isPackUnit } from "../../lib/pack-size";
+import { acceptsDecimals, quantityProblem, roundQuantity } from "../../lib/units";
 import type { PolicyInput, TestInput, TestStandardItemsInput, TestUpdate } from "../../types/issue";
 
 // Admin-maintained rules for issuing: the test catalog (which container each test needs) and the
@@ -36,13 +39,14 @@ export async function listTests(conn: DbOrTx = db()) {
 }
 
 export async function createTest(input: TestInput, conn: DbOrTx = db()) {
+  const labIds = await resolveLabIds(conn, input.labIds);
   try {
     const [row] = await conn
       .insert(testCatalog)
       .values({
         code: input.code,
         name: input.name,
-        containersConfirmed: input.containersConfirmed,
+        labIds,
         ...containerFields(input),
       })
       .returning();
@@ -54,9 +58,12 @@ export async function createTest(input: TestInput, conn: DbOrTx = db()) {
 }
 
 export async function updateTest(input: TestUpdate, conn: DbOrTx = db()) {
+  const [current] = await conn.select({ labIds: testCatalog.labIds }).from(testCatalog).where(eq(testCatalog.id, input.id));
+  if (!current) throw new NotFoundError("Test");
+  const labIds = await resolveLabIds(conn, input.labIds, current.labIds);
   const result = await conn
     .update(testCatalog)
-    .set({ name: input.name, containersConfirmed: input.containersConfirmed, ...containerFields(input) })
+    .set({ name: input.name, labIds, ...containerFields(input) })
     .where(eq(testCatalog.id, input.id))
     .returning({ id: testCatalog.id });
   if (result.length === 0) throw new NotFoundError("Test");
@@ -123,6 +130,8 @@ export async function setTestStandardItems(input: TestStandardItemsInput, conn: 
           name: itemTypes.name,
           trackingMode: itemTypes.trackingMode,
           benchSupply: itemTypes.benchSupply,
+          unit: itemTypes.unitOfMeasure,
+          packSize: itemTypes.packSize,
         })
         .from(itemTypes)
         .where(inArray(itemTypes.id, input.items.map((i) => i.itemTypeId)));
@@ -139,25 +148,29 @@ export async function setTestStandardItems(input: TestStandardItemsInput, conn: 
           `${bench.name} is a bench supply, shared by many patients. Record it under Used for test, so it cannot be listed against a test`,
         );
       }
+      // What one run uses: whole, except for an item counted in a measured unit (litre, mL, kg). A pack item is
+      // listed in loose pieces, which are always whole.
+      for (const line of input.items) {
+        const f = found.find((x) => x.id === line.itemTypeId);
+        const inPieces = f !== undefined && isPackUnit(f.unit) && f.packSize > 1;
+        const problem = quantityProblem(roundQuantity(line.quantity), !inPieces && acceptsDecimals(f?.unit));
+        if (problem) throw new ValidationError(`${f?.name ?? "Item"}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+      }
     }
 
     await tx.delete(testStandardItems).where(eq(testStandardItems.testId, input.testId));
     if (input.items.length > 0) {
       await tx
         .insert(testStandardItems)
-        .values(input.items.map((i) => ({ testId: input.testId, itemTypeId: i.itemTypeId, quantity: i.quantity })));
+        .values(input.items.map((i) => ({ testId: input.testId, itemTypeId: i.itemTypeId, quantity: roundQuantity(i.quantity) })));
     }
-    await tx
-      .update(testCatalog)
-      .set({ consumptionConfirmed: input.consumptionConfirmed })
-      .where(eq(testCatalog.id, input.testId));
   });
 }
 
 /** Adds a test together with its items, all or nothing, so a bad item never leaves a half-made test behind. */
 export async function createTestWithItems(
   input: TestInput,
-  standard: Pick<TestStandardItemsInput, "items" | "consumptionConfirmed">,
+  standard: Pick<TestStandardItemsInput, "items">,
   conn: DbOrTx = db(),
 ) {
   return conn.transaction(async (tx) => {
@@ -170,7 +183,7 @@ export async function createTestWithItems(
 /** Saves a test's details and its items together, all or nothing. */
 export async function updateTestWithItems(
   input: TestUpdate,
-  standard: Pick<TestStandardItemsInput, "items" | "consumptionConfirmed">,
+  standard: Pick<TestStandardItemsInput, "items">,
   conn: DbOrTx = db(),
 ) {
   await conn.transaction(async (tx) => {

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { can } from "@/server/auth/permissions";
 import { requirePermission } from "@/server/auth/session";
 import { listActiveItemTypes, listActiveLocations } from "@/server/services/catalog.service";
 import { listDeliveriesPage, listBatchesWithoutDeliveryPage } from "@/server/services/delivery.service";
@@ -8,8 +9,6 @@ import { StockInForm } from "./StockInForm";
 import { describeRequestQuantity } from "@/lib/pack-size";
 import {
   linkButtonClass,
-  pageSubtitleClass,
-  pageTitleClass,
   panelClass,
   tableClass,
   tdClass,
@@ -23,11 +22,13 @@ export default async function StockInPage({
 }: {
   searchParams: Promise<{ page?: string; bpage?: string }>;
 }) {
-  const session = await requirePermission("stock_in");
+  const session = await requirePermission("view_stock_in");
+  // Viewing the deliveries is one permission, recording a new one is another: without stock_in only the lists show.
+  const mayRecord = can(session.role, "stock_in");
   const sp = await searchParams;
   const [itemTypes, locations, deliveryPage, legacyPage] = await Promise.all([
-    listActiveItemTypes(),
-    listActiveLocations(),
+    mayRecord ? listActiveItemTypes() : [],
+    mayRecord ? listActiveLocations() : [],
     listDeliveriesPage(parsePage(sp.page)),
     listBatchesWithoutDeliveryPage(parsePage(sp.bpage)),
   ]);
@@ -41,19 +42,17 @@ export default async function StockInPage({
 
   const header = (
     <>
-      <h1 className={pageTitleClass}>Stock in</h1>
-      <p className={pageSubtitleClass}>
-        Record a delivery. Count it in cartons, packs or pieces, whichever the delivery note says. Cartons, packs and
-        bottles each get their own barcode label; bulk items also get one label for the whole batch.
-      </p>
+      <h1 className="sr-only">Stock in</h1>
     </>
   );
 
   return (
     <div className="flex flex-col gap-6">
-      {itemTypes.length === 0 || stores.length === 0 ? (
+      {!mayRecord ? (
+        header
+      ) : itemTypes.length === 0 || stores.length === 0 ? (
         <>
-          <div>{header}</div>
+          {header}
           <p className="max-w-xl rounded-xl border border-line bg-surface p-4 text-sm">
             {stores.length === 0 ? "No store location exists yet. " : ""}
             {itemTypes.length === 0 ? "No item types exist yet. " : ""}
@@ -72,8 +71,7 @@ export default async function StockInPage({
             trackingMode: i.trackingMode,
             unit: i.unitOfMeasure,
             packSize: i.packSize,
-            packSizeConfirmed: i.packSizeConfirmed,
-            packsPerCarton: i.packsPerCarton,
+                    packsPerCarton: i.packsPerCarton,
             testsPerUnit: i.testsPerUnit,
           }))}
           stores={stores.map((s) => ({ id: s.id, name: s.name }))}
@@ -136,9 +134,6 @@ export default async function StockInPage({
       {legacyBatches.length > 0 ? (
         <section className={`${panelClass} overflow-x-auto`}>
           <h2 className="text-[17px] font-semibold">Received before deliveries</h2>
-          <p className="mb-3 text-sm text-zinc-500">
-            These batches were stocked in before deliveries had their own DV code, so they open straight to their labels.
-          </p>
           <table className={tableClass}>
             <thead>
               <tr>

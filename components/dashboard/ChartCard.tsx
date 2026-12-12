@@ -5,7 +5,7 @@ export function ChartCard({ title, action, children }: { title: string; action?:
   return (
     <section className="min-w-0 rounded-xl border border-line bg-surface p-4">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="text-[12.5px] font-semibold text-muted">{title}</h2>
+        <h2 className="text-[12.5px] font-medium text-muted">{title}</h2>
         {action}
       </div>
       {children}

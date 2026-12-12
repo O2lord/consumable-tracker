@@ -42,6 +42,7 @@ export async function lockBatchByCode(tx: Tx, code: string) {
       itemTypeId: itemTypes.id,
       itemName: itemTypes.name,
       trackingMode: itemTypes.trackingMode,
+      unitOfMeasure: itemTypes.unitOfMeasure,
     })
     .from(batches)
     .innerJoin(itemTypes, eq(itemTypes.id, batches.itemTypeId))

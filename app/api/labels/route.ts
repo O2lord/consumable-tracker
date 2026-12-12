@@ -16,7 +16,12 @@ async function authorize() {
   const session = await getSession();
   if (!session) return { error: NextResponse.json({ error: "Sign in first" }, { status: 401 }) };
   // Whoever records a conversion prints the label for what it made, so that permission is enough too.
-  if (!can(session.role, "stock_in") && !can(session.role, "view_location_stock") && !can(session.role, "record_conversion")) {
+  if (
+    !can(session.role, "stock_in") &&
+    !can(session.role, "view_stock_in") &&
+    !can(session.role, "view_location_stock") &&
+    !can(session.role, "record_conversion")
+  ) {
     return { error: NextResponse.json({ error: "You are not allowed to print labels" }, { status: 403 }) };
   }
   return { session };

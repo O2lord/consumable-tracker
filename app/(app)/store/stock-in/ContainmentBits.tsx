@@ -1,20 +1,14 @@
 import Link from "next/link";
 import { SmartPrint } from "@/components/labels/SmartPrint";
+import { BackButton } from "@/components/ui/BackButton";
 import { linkButtonClass, monoChipClass } from "@/components/ui/styles";
 import { Tag } from "@/components/ui/Tag";
 
 // Small pieces shared by the pages that walk down a delivery: batch -> carton -> pack -> bottle.
 
-/** "Back" link in the same style as the other store pages. */
+/** Back button for the pages that walk down a delivery. */
 export function BackLink({ href }: { href: string }) {
-  return (
-    <Link href={href} className="mb-4 flex w-fit items-center gap-1.5 text-sm font-semibold text-side-title hover:underline">
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-        <path d="M10 3L5 8l5 5" />
-      </svg>
-      Back
-    </Link>
-  );
+  return <BackButton href={href} className="mb-4" />;
 }
 
 /** A small caption above a value, for the details panel of a page. */

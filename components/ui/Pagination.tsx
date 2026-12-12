@@ -16,12 +16,12 @@ export function Pagination({
   pathname,
   params = {},
   param = "page",
-  noun = "rows",
 }: {
   info: PageInfo;
   pathname: string;
   params?: Record<string, string | undefined>;
   param?: string;
+  /** Accepted so existing callers keep compiling; the count line is no longer shown. */
   noun?: string;
 }) {
   if (info.totalPages <= 1) return null;
@@ -34,15 +34,9 @@ export function Pagination({
     return s ? `${pathname}?${s}` : pathname;
   };
 
-  const first = info.offset + 1;
-  const last = Math.min(info.offset + info.pageSize, info.total);
-
   return (
-    <nav aria-label="Pagination" className="mt-4 flex flex-wrap items-center justify-between gap-3">
-      <p className="text-sm text-muted">
-        Showing {first}-{last} of {info.total} {noun}
-      </p>
-      <div className="flex flex-wrap items-center gap-1.5">
+    <nav aria-label="Pagination" className="mt-4 flex flex-col items-center gap-3">
+      <div className="flex flex-wrap items-center justify-center gap-1.5">
         {info.page > 1 ? (
           <Link href={href(info.page - 1)} className={idle} rel="prev">
             Previous

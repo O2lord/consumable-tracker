@@ -105,7 +105,9 @@ export async function resolveDiscrepancyAction(_prev: FormState, formData: FormD
       session.userId,
     );
     revalidatePath("/reports/discrepancies");
+    revalidatePath("/reports/discrepancies/[code]", "page");
     revalidatePath("/dashboard");
+  revalidatePath("/admin/overview");
     return {
       message:
         r.remainingOnTransfer === 0

@@ -42,7 +42,12 @@ export function pageWindow(page: number, totalPages: number): Array<number | nul
   const nums = [...keep].filter((n) => n >= 1 && n <= totalPages).sort((a, b) => a - b);
   const out: Array<number | null> = [];
   nums.forEach((n, i) => {
-    if (i > 0 && n - nums[i - 1] > 1) out.push(null);
+    if (i > 0) {
+      const skipped = n - nums[i - 1] - 1;
+      // An ellipsis stands for two or more pages. A single skipped page is shown as its own number instead.
+      if (skipped === 1) out.push(n - 1);
+      else if (skipped > 1) out.push(null);
+    }
     out.push(n);
   });
   return out;

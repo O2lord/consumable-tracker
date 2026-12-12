@@ -37,6 +37,10 @@ export interface DialogSpec {
   disabled?: boolean;
   /** A larger pop-up, for forms with a wide table. */
   wide?: boolean;
+  /** Show this icon on the button instead of the text (the label stays as its tooltip and screen-reader name). */
+  icon?: ReactNode;
+  /** Draw this button filled as the main one. Left out, the first button is the main one. */
+  primary?: boolean;
   /** The form to fill in. */
   content: ReactNode;
 }
@@ -46,6 +50,8 @@ interface GroupProps {
   header: ReactNode;
   /** One button and pop-up each. The first is the main (filled) button, the rest are outlined. */
   dialogs: DialogSpec[];
+  /** Extra controls (a filter, an export slot) shown in the same row, just before the dialog buttons. */
+  actions?: ReactNode;
 }
 
 /**
@@ -54,7 +60,7 @@ interface GroupProps {
  * with the error and everything that was typed. The pop-up is only mounted while open, so the form is
  * empty the next time it opens.
  */
-export function FormDialogGroup({ header, dialogs }: GroupProps) {
+export function FormDialogGroup({ header, dialogs, actions }: GroupProps) {
   const [openIndex, setOpenIndex] = useState<number | null>(null);
 
   // The saved form shows its own toast; all that is left to do here is close the pop-up.
@@ -67,16 +73,19 @@ export function FormDialogGroup({ header, dialogs }: GroupProps) {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-80">{header}</div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {actions}
           {dialogs.map((d, i) => (
             <button
               key={d.buttonLabel}
               type="button"
               disabled={d.disabled}
               onClick={() => setOpenIndex(i)}
-              className={i === 0 ? buttonClass : `${ghostButtonClass} py-2.5`}
+              aria-label={d.icon ? d.buttonLabel : undefined}
+              title={d.icon ? d.buttonLabel : undefined}
+              className={(d.primary ?? i === 0) ? buttonClass : `${ghostButtonClass} py-2.5${d.icon ? " inline-flex items-center justify-center px-3" : ""}`}
             >
-              {d.buttonLabel}
+              {d.icon ?? d.buttonLabel}
             </button>
           ))}
         </div>
@@ -98,6 +107,8 @@ interface RowDialogProps {
   buttonLabel: string;
   /** Title of the pop-up. Defaults to the button label. */
   title?: string;
+  /** A larger pop-up, for forms with a wide table or a long list of choices. */
+  wide?: boolean;
   /** The form to fill in. */
   children: ReactNode;
 }
@@ -126,7 +137,7 @@ function PenIcon() {
  * accessible name and tooltip. A successful save closes the pop-up, and the pop-up is only mounted while
  * open so the form always starts from the saved values.
  */
-export function RowFormDialog({ buttonLabel, title, children }: RowDialogProps) {
+export function RowFormDialog({ buttonLabel, title, wide, children }: RowDialogProps) {
   const [open, setOpen] = useState(false);
   const succeeded = useCallback(() => setOpen(false), []);
   const control = useMemo(() => ({ succeeded }), [succeeded]);
@@ -143,8 +154,50 @@ export function RowFormDialog({ buttonLabel, title, children }: RowDialogProps) 
         <PenIcon />
       </button>
       {open ? (
-        <Modal title={title ?? buttonLabel} onClose={() => setOpen(false)}>
+        <Modal title={title ?? buttonLabel} wide={wide} onClose={() => setOpen(false)}>
           <DialogContext.Provider value={control}>{children}</DialogContext.Provider>
+        </Modal>
+      ) : null}
+    </>
+  );
+}
+
+function EyeIcon() {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
+/** An eye-icon button for a table row that opens read-only details in a pop-up. buttonLabel is the accessible name and tooltip. */
+export function RowViewDialog({ buttonLabel, title, children }: RowDialogProps) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        aria-label={buttonLabel}
+        title={buttonLabel}
+        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-ink hover:bg-brand-soft"
+      >
+        <EyeIcon />
+      </button>
+      {open ? (
+        <Modal title={title ?? buttonLabel} onClose={() => setOpen(false)}>
+          {children}
         </Modal>
       ) : null}
     </>
@@ -153,11 +206,13 @@ export function RowFormDialog({ buttonLabel, title, children }: RowDialogProps) 
 
 interface Props extends Omit<DialogSpec, "content"> {
   header: ReactNode;
+  /** Extra controls in the button row, before the main button (see FormDialogGroup). */
+  actions?: ReactNode;
   /** The form to fill in. */
   children: ReactNode;
 }
 
 /** The common case: a header with one button at the top right that opens one form in a pop-up. */
-export function FormDialog({ header, children, ...spec }: Props) {
-  return <FormDialogGroup header={header} dialogs={[{ ...spec, content: children }]} />;
+export function FormDialog({ header, actions, children, ...spec }: Props) {
+  return <FormDialogGroup header={header} actions={actions} dialogs={[{ ...spec, content: children }]} />;
 }

@@ -12,6 +12,7 @@ interface Row {
   scanned: string;
   result: CodeLookup | { kind: "failed" };
   destination: Destination | null;
+  resolveDestination: Destination | null;
 }
 
 function describe(row: Row): { ok: boolean; text: string } {
@@ -82,14 +83,16 @@ export function LabelCheck() {
     setBusy(true);
     let result: Row["result"];
     let destination: Destination | null = null;
+    let resolveDestination: Destination | null = null;
     try {
       const response = await lookupLabelAction(value);
       result = response.result;
       destination = response.destination;
+      resolveDestination = response.resolveDestination;
     } catch {
       result = { kind: "failed" };
     }
-    const row: Row = { id: Date.now() + Math.random(), scanned: value, result, destination };
+    const row: Row = { id: Date.now() + Math.random(), scanned: value, result, destination, resolveDestination };
     setRows((prev) => [row, ...prev].slice(0, 15));
     setStatus(describe(row).ok ? "ok" : "error");
     setBusy(false);
@@ -109,13 +112,25 @@ export function LabelCheck() {
               <span className="font-mono font-medium">{row.scanned}</span>
               <br />
               <span className={d.ok ? "text-ok" : "text-bad"}>{d.text}</span>
-              {row.destination ? (
-                <Link
-                  href={row.destination.href}
-                  className="mt-2 flex w-fit items-center rounded-lg border border-line bg-surface px-3 py-1.5 text-sm font-medium text-ink hover:bg-brand-soft"
-                >
-                  {row.destination.label}
-                </Link>
+              {row.destination || row.resolveDestination ? (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {row.destination ? (
+                    <Link
+                      href={row.destination.href}
+                      className="flex w-fit items-center rounded-lg border border-line bg-surface px-3 py-1.5 text-sm font-medium text-ink hover:bg-brand-soft"
+                    >
+                      {row.destination.label}
+                    </Link>
+                  ) : null}
+                  {row.resolveDestination ? (
+                    <Link
+                      href={row.resolveDestination.href}
+                      className="flex w-fit items-center rounded-lg bg-brand px-3 py-1.5 text-sm font-semibold text-brand-ink hover:opacity-90"
+                    >
+                      {row.resolveDestination.label}
+                    </Link>
+                  ) : null}
+                </div>
               ) : null}
             </li>
           );

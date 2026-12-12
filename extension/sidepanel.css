@@ -14,6 +14,9 @@
 * { box-sizing: border-box; }
 body { margin: 0; padding: 14px; color: var(--ink); background: var(--bg); font-size: 14px; line-height: 1.4; }
 h1 { font-size: 17px; margin: 0 0 4px; }
+.logo { display: block; margin: 4px auto 14px; }
+#view-login h1 { text-align: center; }
+#view-login > .muted:first-of-type { text-align: center; }
 section[hidden], [hidden] { display: none !important; }
 
 label { display: block; margin: 10px 0; font-weight: 600; font-size: 13px; }

@@ -1,14 +1,34 @@
 import type { ReactNode } from "react";
-import type { BottlesByState } from "@/server/services/dashboard.service";
+import type { BottlesByState, FlowKind } from "@/server/services/dashboard.service";
 import { scopeNoun, type ItemScope } from "@/lib/dashboard-prefs";
 import { ChartCard, Legend } from "./ChartCard";
 
 const R = 40;
 const C = 2 * Math.PI * R;
 
-/** Where every item is in its life, as one ring. Bottles have four states; bulk items are on the shelf or used. */
-export function StateDonut({ states, scope = "bottles", settings }: { states: BottlesByState; scope?: ItemScope; settings?: ReactNode }) {
-  const slices = [
+/**
+ * Where every item is in its life, as one ring. Bottles have four states; bulk items are on the shelf or used.
+ * A store (kind "distributed") never issues or takes returns, so it only shows what is in store and on its way out.
+ */
+export function StateDonut({
+  states,
+  scope = "bottles",
+  settings,
+  kind = "issued",
+}: {
+  states: BottlesByState;
+  scope?: ItemScope;
+  settings?: ReactNode;
+  kind?: FlowKind;
+}) {
+  const slices =
+    kind === "distributed"
+      ? [
+          { label: "In store", value: states.inStore, color: "var(--chart-green)" },
+          { label: "In transit", value: states.inTransit, color: "var(--muted)" },
+          ...(states.voided > 0 ? [{ label: "Voided", value: states.voided, color: "var(--chart-red)" }] : []),
+        ]
+      : [
     { label: "In store", value: states.inStore, color: "var(--chart-green)" },
     { label: "Issued", value: states.issued, color: "var(--chart-amber)" },
     // Bulk items that were issued or used for a test.
@@ -16,9 +36,10 @@ export function StateDonut({ states, scope = "bottles", settings }: { states: Bo
     { label: "Returned", value: states.returned, color: "var(--chart-blue)" },
     { label: "Voided", value: states.voided, color: "var(--chart-red)" },
     // Only shown when something is on a truck, so the usual view matches the four-state design.
-    ...(states.inTransit > 0 ? [{ label: "In transit", value: states.inTransit, color: "var(--muted)" }] : []),
-  ];
-  const total = slices.reduce((s, x) => s + x.value, 0);
+          ...(states.inTransit > 0 ? [{ label: "In transit", value: states.inTransit, color: "var(--muted)" }] : []),
+        ];
+  // Rounded to one decimal: the slices are already rounded, but their float sum is not (255.79999999999998).
+  const total = Math.round(slices.reduce((s, x) => s + x.value, 0) * 10) / 10;
 
   let offset = 0;
   return (

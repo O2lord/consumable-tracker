@@ -4,6 +4,7 @@ import { generateBatchCode, generateSerial, parseSerial } from "@/lib/serial";
 import { parsePrinterHost } from "@/lib/printer";
 import { formDataToObject, issuesToMessage } from "@/lib/form";
 import type { Label } from "@/lib/label-types";
+import { detailLine } from "@/lib/label-types";
 
 const serialLabel = (): Label => ({
   kind: "serial",
@@ -41,6 +42,32 @@ describe("zpl", () => {
 
   it("round-trips: a generated serial passes validation", () => {
     for (let i = 0; i < 50; i++) expect(parseSerial(generateSerial())).not.toBeNull();
+  });
+});
+
+describe("batch label details", () => {
+  const batch = (extra: Record<string, unknown> = {}): Label =>
+    ({ kind: "batch", code: generateBatchCode(), itemName: "FORMALIN 10%", quantity: 2000, ...extra }) as Label;
+
+  it("says when stock made by a conversion was prepared, and leaves out the quantity and the lot", () => {
+    const line = detailLine(batch({ preparedOn: "2026-11-03", expiryDate: "2026-11-25", lotNo: "CNV7K2M9QXR4" }));
+    expect(line).toBe("PREP 2026-11-03  EXP 2026-11-25");
+    // It must fit the 38 characters the small label keeps for this line, so nothing is cut off.
+    expect(line.length).toBeLessThanOrEqual(38);
+  });
+
+  it("fits the printer's details line for a conversion with no expiry", () => {
+    expect(detailLine(batch({ preparedOn: "2026-11-03", lotNo: "CNV7K2M9QXR4" }))).toBe("PREP 2026-11-03");
+  });
+
+  it("keeps the quantity, expiry and lot for received stock", () => {
+    expect(detailLine(batch({ expiryDate: "2027-03-31", lotNo: "A123" }))).toBe("QTY 2000  EXP 2027-03-31  LOT A123");
+    expect(detailLine(batch({ cartonCount: 3, preparedOn: null }))).toBe("3 CARTONS");
+  });
+
+  it("prints the preparation date on the ZPL label", () => {
+    const zpl = labelToZpl(batch({ preparedOn: "2026-11-03", expiryDate: "2026-11-25" }));
+    expect(zpl).toContain("PREP 2026-11-03  EXP 2026-11-25");
   });
 });
 

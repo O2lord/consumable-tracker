@@ -24,6 +24,7 @@ import type { FormState } from "@/components/forms/form-state";
 const refresh = (code: string) => {
   revalidatePath(`/store/requests/${code}`);
   revalidatePath("/store/requests");
+  revalidatePath("/store/transfers");
 };
 
 type ParsedLines = { lines: { itemTypeId: string; quantity: number; inPieces: boolean }[] } | { error: string };
@@ -43,8 +44,12 @@ async function readLines(formData: FormData): Promise<ParsedLines> {
   for (let i = 0; i < ids.length; i++) {
     if (!ids[i]) continue;
     const typed = Number(quantities[i]);
-    if (!Number.isInteger(typed) || typed < 1) return { error: "Enter a whole number of at least 1 for every item" };
     const entry: EntryUnit = entries[i] === "alt" ? "alt" : "stock";
+    // Pieces and packs are whole. A number in the item's own unit may be a part (0.5 litre): request.service checks it
+    // against the item's unit, so a pack item still refuses a part there.
+    if (!Number.isFinite(typed) || typed <= 0 || (entry === "alt" && !Number.isInteger(typed))) {
+      return { error: entry === "alt" ? "Enter a whole number of at least 1 for every item" : "Enter an amount above 0 for every item" };
+    }
     const item = itemById.get(ids[i]);
     if (entry === "alt" && !item) return { error: "One of the items is no longer available. Choose it again" };
     const saved = item ? toRequestQuantity(typed, entry, item.unitOfMeasure, item.packSize) : { quantity: typed, inPieces: false };
@@ -85,6 +90,7 @@ export async function createRequestAction(_prev: FormState, formData: FormData):
     return toFormError(err);
   }
   revalidatePath("/store/requests");
+  revalidatePath("/store/transfers");
   // redirect() works by throwing, so it stays outside the try block.
   redirect(`/store/requests/${code}`);
 }
@@ -169,8 +175,9 @@ export async function approveRequestAction(_prev: FormState, formData: FormData)
   const lines: { lineId: string; quantityApproved: number }[] = [];
   for (let i = 0; i < lineIds.length; i++) {
     const quantityApproved = Number(approved[i]);
-    if (!Number.isInteger(quantityApproved) || quantityApproved < 0) {
-      return { error: "Enter a whole number for every item (0 declines an item)" };
+    // Whole or part: request.service checks it against the item's unit (parts only for litre, mL, kg and the like).
+    if (!Number.isFinite(quantityApproved) || quantityApproved < 0) {
+      return { error: "Enter an amount for every item (0 declines an item)" };
     }
     lines.push({ lineId: lineIds[i], quantityApproved });
   }

@@ -1,37 +1,31 @@
-import { requirePermission } from "@/server/auth/session";
-import { PERMISSION_GROUPS, type Permission } from "@/server/auth/permissions";
+import { requireAnyPermission } from "@/server/auth/session";
+import { can } from "@/server/auth/permissions";
 import { listRoles } from "@/server/services/roles.service";
 import { ActionForm } from "@/components/forms/ActionForm";
 import { FormDialog, RowFormDialog } from "@/components/forms/FormDialog";
 import { Field } from "@/components/ui/Field";
 import { inputClass, tableClass, tdClass, thClass } from "@/components/ui/styles";
 import { createRoleAction, deleteRoleAction, updateRoleAction } from "./actions";
+import { PermissionPicker } from "./PermissionPicker";
 
 export const metadata = { title: "Roles" };
 
 type RoleRow = Awaited<ReturnType<typeof listRoles>>[number];
 
 export default async function RolesPage() {
-  await requirePermission("manage_roles");
+  const session = await requireAnyPermission("view_roles", "manage_roles");
+  // view_roles lists the roles read-only; adding, editing and deleting need manage_roles.
+  const mayManage = can(session.role, "manage_roles");
   const rows = await listRoles();
+  const heading = <h1 className="sr-only">Roles</h1>;
 
   return (
     <div className="flex flex-col gap-6">
-      <FormDialog
-        buttonLabel="Add role"
-        title="Add a role"
-        header={
-          <>
-            <h1 className="text-[22px] font-bold tracking-tight">Roles</h1>
-            <p className="mt-1 text-sm text-zinc-500">
-              A role is a set of things a person may do. Give each person a role under Users. Changing a role
-              takes effect for its people the next time they load a page.
-            </p>
-          </>
-        }
-      >
+      {!mayManage ? heading : null}
+      {mayManage ? (
+      <FormDialog buttonLabel="Add role" title="Add a role" wide header={heading}>
         <ActionForm action={createRoleAction} submitLabel="Create role">
-          <Field label="Role name" hint="For example Lab supervisor">
+          <Field label="Role name" tip="For example Lab supervisor">
             <input name="name" required maxLength={60} className={inputClass} />
           </Field>
           <Field label="Description (optional)">
@@ -40,6 +34,7 @@ export default async function RolesPage() {
           <PermissionPicker selected={[]} />
         </ActionForm>
       </FormDialog>
+      ) : null}
 
       <section className="overflow-x-auto rounded-xl border border-line bg-surface px-2 py-1">
         <table className={tableClass}>
@@ -49,7 +44,7 @@ export default async function RolesPage() {
               <th className={thClass}>Description</th>
               <th className={thClass}>People</th>
               <th className={thClass}>Permissions</th>
-              <th className={thClass}>Actions</th>
+              {mayManage ? <th className={thClass}>Actions</th> : null}
             </tr>
           </thead>
           <tbody>
@@ -62,14 +57,16 @@ export default async function RolesPage() {
                 <td className={tdClass}>{row.description || "-"}</td>
                 <td className={tdClass}>{row.userCount}</td>
                 <td className={tdClass}>{row.permissions.length}</td>
+                {mayManage ? (
                 <td className={tdClass}>
                   <div className="flex flex-nowrap items-center gap-2 whitespace-nowrap">
-                    <RowFormDialog buttonLabel="Edit" title={`Edit ${row.name}`}>
+                    <RowFormDialog buttonLabel="Edit" title={`Edit ${row.name}`} wide>
                       <EditForm row={row} />
                     </RowFormDialog>
                     {row.locked ? null : <DeleteForm row={row} />}
                   </div>
                 </td>
+                ) : null}
               </tr>
             ))}
           </tbody>
@@ -115,36 +112,5 @@ function DeleteForm({ row }: { row: RoleRow }) {
     >
       <input type="hidden" name="code" value={row.code} />
     </ActionForm>
-  );
-}
-
-/** Every permission as a tick box, in groups. Ticked boxes arrive as repeated "permissions" fields. */
-function PermissionPicker({ selected, locked = false }: { selected: readonly Permission[]; locked?: boolean }) {
-  const chosen = new Set<Permission>(selected);
-  return (
-    <fieldset className="flex flex-col gap-4">
-      <legend className="mb-1 text-sm font-semibold">What this role may do</legend>
-      {PERMISSION_GROUPS.map((group) => (
-        <div key={group.title} className="flex flex-col gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">{group.title}</h3>
-          {group.items.map((item) => (
-            <label key={item.permission} className="flex items-start gap-2 text-sm">
-              <input
-                type="checkbox"
-                name="permissions"
-                value={item.permission}
-                defaultChecked={chosen.has(item.permission)}
-                disabled={locked}
-                className="mt-0.5"
-              />
-              <span>
-                {item.label}
-                {item.hint ? <span className="block text-xs text-muted">{item.hint}</span> : null}
-              </span>
-            </label>
-          ))}
-        </div>
-      ))}
-    </fieldset>
   );
 }

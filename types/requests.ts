@@ -4,7 +4,8 @@ import { z } from "zod";
 
 const lineSchema = z.object({
   itemTypeId: z.uuid(),
-  quantity: z.number().int("Enter a whole number").min(1, "Enter at least 1").max(1_000_000),
+  // Whole or part: the service checks it against the item's unit (parts only for litre, mL, kg and the like).
+  quantity: z.number().positive("Enter an amount above 0").max(1_000_000),
   /** True when `quantity` counts loose pieces of a pack item rather than the item's own unit. */
   inPieces: z.boolean().optional().default(false),
 });
@@ -54,7 +55,7 @@ export const approveRequestSchema = z
       .array(
         z.object({
           lineId: z.uuid(),
-          quantityApproved: z.number().int("Enter a whole number").min(0).max(1_000_000),
+          quantityApproved: z.number().min(0).max(1_000_000),
         }),
       )
       .min(1),

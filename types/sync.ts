@@ -41,4 +41,9 @@ export interface SyncResult {
   id: string;
   status: SyncResultStatus;
   message: string;
+  /**
+   * For a received bottle (OK or DUPLICATE): how many of the transfer's bottles are scanned in once this scan is
+   * counted, and how many were sent. Lets the screen keep its count right without waiting for a page refresh.
+   */
+  progress?: { scanned: number; expected: number };
 }

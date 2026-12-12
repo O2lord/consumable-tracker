@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { appendEvents, type DbOrTx, type NewEvent, type Tx } from "../audit/events";
 import { db } from "../db/client";
-import { batches, itemTypes, packs, transferItemPacks, transferItems, transfers, units } from "../db/schema";
-import { InvalidSerialError, NotFoundError, ValidationError, WrongTransferError } from "../domain/errors";
+import { batches, cartons, itemTypes, packs, transferItemPacks, transferItems, transfers, units } from "../db/schema";
+import { DomainError, InvalidSerialError, NotFoundError, ValidationError, WrongTransferError } from "../domain/errors";
 import {
   assertCanReceiveAt,
   assertCountPlausible,
@@ -17,8 +17,9 @@ import {
 } from "../domain/rules";
 import { transition } from "../domain/state-machine";
 import type { Actor } from "../domain/types";
-import { isValidBatchCode, normalizeCode, parsePackCode, parseSerial, parseTransferCode } from "../../lib/serial";
+import { isValidBatchCode, normalizeCode, parseCartonCode, parsePackCode, parseSerial, parseTransferCode } from "../../lib/serial";
 import { toLineQuantity, type CountUnit } from "../../lib/pack-size";
+import { acceptsDecimals, roundQuantity } from "../../lib/units";
 import { closePackLinks } from "./pack.service";
 import { syncRequestFromTransfers } from "./request-sync.service";
 
@@ -47,6 +48,77 @@ async function lockTransfer(tx: Tx, transferId: string) {
 }
 
 /**
+ * What the receiver has to scan, said in labels: a whole carton is one label, a whole pack is one, and a bottle that
+ * did not come in a whole pack or carton is one. A carton or pack counts as scanned once every bottle of it is received.
+ * Counts only (never codes), and the same blind rule as the bottle count: nothing here says which labels are missing.
+ */
+async function receiptLabels(conn: DbOrTx, transferId: string) {
+  const rows = await conn.execute<{ kind: string; item_name: string; sent: number; received: number }>(sql`
+    with lines as (
+      select u.pack_id, u.carton_id, u.item_type_id, (ti.received_at is not null) as received
+      from consumables.transfer_items ti
+      join consumables.units u on u.id = ti.unit_id
+      where ti.transfer_id = ${transferId}::uuid
+    ),
+    whole_cartons as (
+      select u.carton_id as id
+      from consumables.units u
+      where u.carton_id in (select carton_id from lines where carton_id is not null)
+      group by u.carton_id
+      having count(*) = (select count(*) from lines l where l.carton_id = u.carton_id)
+    ),
+    whole_packs as (
+      select u.pack_id as id
+      from consumables.units u
+      where u.pack_id in (select pack_id from lines where pack_id is not null)
+      group by u.pack_id
+      having count(*) = (select count(*) from lines l where l.pack_id = u.pack_id)
+    ),
+    labels as (
+      select 'carton'::text as kind, (array_agg(l.item_type_id))[1] as item_type_id, bool_and(l.received) as done
+      from lines l
+      where l.carton_id in (select id from whole_cartons)
+      group by l.carton_id
+      union all
+      select 'pack'::text, (array_agg(l.item_type_id))[1], bool_and(l.received)
+      from lines l
+      where l.pack_id in (select id from whole_packs)
+        and (l.carton_id is null or l.carton_id not in (select id from whole_cartons))
+      group by l.pack_id
+      union all
+      select 'bottle'::text, l.item_type_id, l.received
+      from lines l
+      where (l.pack_id is null or l.pack_id not in (select id from whole_packs))
+        and (l.carton_id is null or l.carton_id not in (select id from whole_cartons))
+    )
+    select x.kind, it.name as item_name, count(*)::int as sent, (count(*) filter (where x.done))::int as received
+    from labels x
+    join consumables.item_types it on it.id = x.item_type_id
+    group by x.kind, it.name
+    order by it.name
+  `);
+  const tally = {
+    cartons: { sent: 0, received: 0 },
+    packs: { sent: 0, received: 0 },
+    loose: { sent: 0, received: 0 },
+  };
+  const byItem = new Map<string, { itemName: string; cartons: number; packs: number; bottles: number }>();
+  for (const r of rows) {
+    const bucket = r.kind === "carton" ? tally.cartons : r.kind === "pack" ? tally.packs : tally.loose;
+    bucket.sent += r.sent;
+    bucket.received += r.received;
+    const left = r.sent - r.received;
+    if (left <= 0) continue;
+    const entry = byItem.get(r.item_name) ?? { itemName: r.item_name, cartons: 0, packs: 0, bottles: 0 };
+    if (r.kind === "carton") entry.cartons += left;
+    else if (r.kind === "pack") entry.packs += left;
+    else entry.bottles += left;
+    byItem.set(r.item_name, entry);
+  }
+  return { labels: tally, unscannedLabels: [...byItem.values()] };
+}
+
+/**
  * What the receive screen shows. It deliberately omits quantities that were dispatched, so batch
  * counts are blind. Serialized units are shown as "x of y" and how many of each item are still unscanned, never
  * their codes: a list of codes could be copied into the scan box and marked received without the bottle being there.
@@ -54,6 +126,8 @@ async function lockTransfer(tx: Tx, transferId: string) {
 export async function getReceiptProgress(transferId: string, conn: DbOrTx = db()) {
   const [t] = await conn.select().from(transfers).where(eq(transfers.id, transferId));
   if (!t) throw new NotFoundError("Transfer");
+
+  const { labels, unscannedLabels } = await receiptLabels(conn, t.id);
 
   const [counts] = await conn
     .select({
@@ -116,6 +190,8 @@ export async function getReceiptProgress(transferId: string, conn: DbOrTx = db()
     serialExpected: counts?.expected ?? 0,
     serialScanned: counts?.scanned ?? 0,
     unscannedByItem,
+    labels,
+    unscannedLabels,
     quantityLines: quantityLines.map(({ dispatched, linkedPacks, ...line }) => ({
       ...line,
       // True when every pack of this line was scanned at dispatch, so it is received by scanning them in.
@@ -276,6 +352,156 @@ export async function receiveUnit(
 
 export type ReceivePackResult = { status: "received" | "duplicate"; packCode: string; itemName: string; received: number };
 
+/** One scan in a bulk receive. */
+export interface BulkReceiveScan {
+  /** The id the device gave the scan; becomes the event id, so a replay is a no-op. */
+  eventId: string;
+  serial: string;
+  occurredAt: Date;
+  deviceId?: string;
+  payload?: Record<string, unknown>;
+}
+
+/** What happened to one scan of a bulk receive: the same answer receiveUnit would have given, or the reason it was refused. */
+export type BulkReceiveOutcome = { ok: true; result: ReceiveUnitResult } | { ok: false; error: DomainError };
+
+/**
+ * Many bottles of ONE transfer scanned at the destination, applied in a single transaction: the transfer is locked
+ * once, the units and their transfer lines are read with one query each, every scan is checked in memory, and the
+ * state changes and ledger events are written in bulk. A scan the rules refuse (unknown serial, not on this transfer,
+ * wrong state) is reported on its own and does not stop the others. The answers come back in the order the scans
+ * were given, and are the same as receiveUnit gives one at a time, including repeats inside the batch.
+ *
+ * Throws (a DomainError) when the whole transfer cannot take scans: it is missing, at another location, or not being received.
+ */
+export async function receiveUnits(
+  transferId: string,
+  scans: readonly BulkReceiveScan[],
+  actor: Actor,
+  conn: DbOrTx = db(),
+): Promise<BulkReceiveOutcome[]> {
+  return conn.transaction(async (tx) => {
+    const transfer = await lockTransfer(tx, transferId);
+    assertCanReceiveAt(actor, transfer.toLocationId);
+    assertStatus(transfer.status, ["RECEIVING"], "receive items");
+
+    const parsed = scans.map((s) => parseSerial(s.serial));
+    const serials = [...new Set(parsed.filter((s): s is NonNullable<typeof s> => Boolean(s)))];
+
+    // The units, locked in a stable order so two overlapping batches cannot wait on each other.
+    type UnitRow = { id: string; serial: string | null; state: (typeof units.$inferSelect)["state"]; transferId: string | null; batchId: string | null; itemName: string };
+    const unitBySerial = new Map<string, UnitRow>();
+    for (const part of chunks(serials)) {
+      await tx.select({ id: units.id }).from(units).where(inArray(units.serial, part)).orderBy(asc(units.id)).for("update");
+      const rows = await tx
+        .select({
+          id: units.id,
+          serial: units.serial,
+          state: units.state,
+          transferId: units.currentTransferId,
+          batchId: units.batchId,
+          itemName: itemTypes.name,
+        })
+        .from(units)
+        .innerJoin(itemTypes, eq(itemTypes.id, units.itemTypeId))
+        .where(inArray(units.serial, part));
+      for (const r of rows) if (r.serial) unitBySerial.set(r.serial, r);
+    }
+
+    // Which of them are lines of this transfer, and which are already received.
+    const lineByUnit = new Map<string, { id: string; receivedAt: Date | null }>();
+    for (const part of chunks([...unitBySerial.values()].map((u) => u.id))) {
+      const rows = await tx
+        .select({ id: transferItems.id, unitId: transferItems.unitId, receivedAt: transferItems.receivedAt })
+        .from(transferItems)
+        .where(and(eq(transferItems.transferId, transfer.id), inArray(transferItems.unitId, part)));
+      for (const r of rows) if (r.unitId) lineByUnit.set(r.unitId, { id: r.id, receivedAt: r.receivedAt });
+    }
+
+    const [c] = await tx
+      .select({
+        expected: sql<number>`count(*) filter (where ${transferItems.unitId} is not null)::int`,
+        scanned: sql<number>`count(*) filter (where ${transferItems.unitId} is not null and ${transferItems.receivedAt} is not null)::int`,
+      })
+      .from(transferItems)
+      .where(eq(transferItems.transferId, transfer.id));
+    const expected = c?.expected ?? 0;
+    let scanned = c?.scanned ?? 0;
+
+    const outcomes: BulkReceiveOutcome[] = [];
+    const accepted: { unit: UnitRow; lineId: string; scan: BulkReceiveScan; step: ReturnType<typeof transition> }[] = [];
+    const takenUnits = new Set<string>();
+    scans.forEach((scan, i) => {
+      try {
+        const serial = parsed[i];
+        if (!serial) throw new InvalidSerialError(scan.serial);
+        const unit = unitBySerial.get(serial);
+        if (!unit) throw new ValidationError(`${serial} is not in the system`);
+        const line = lineByUnit.get(unit.id);
+        if (!line) throw new WrongTransferError(`${serial} is not on this transfer. Check the slip and the destination`);
+        if (line.receivedAt || takenUnits.has(unit.id)) {
+          outcomes.push({ ok: true, result: { status: "duplicate", serial, itemName: unit.itemName, scanned, expected } });
+          return;
+        }
+        assertUnitOnTransfer(unit.transferId, transfer.id, serial);
+        const step = transition(unit.state, "RECEIVE"); // IN_TRANSIT -> IN_STOCK, else a clear error
+        takenUnits.add(unit.id);
+        scanned += 1;
+        accepted.push({ unit, lineId: line.id, scan, step });
+        outcomes.push({ ok: true, result: { status: "received", serial, itemName: unit.itemName, scanned, expected } });
+      } catch (err) {
+        if (!(err instanceof DomainError)) throw err;
+        outcomes.push({ ok: false, error: err });
+      }
+    });
+
+    if (accepted.length > 0) {
+      const now = new Date();
+      // Every RECEIVE lands in the same state, but group by it anyway so the update never assumes that.
+      const idsByState = new Map<string, string[]>();
+      for (const a of accepted) idsByState.set(a.step.to, [...(idsByState.get(a.step.to) ?? []), a.unit.id]);
+      for (const [to, ids] of idsByState) {
+        for (const part of chunks(ids)) {
+          await tx
+            .update(units)
+            .set({ state: to as UnitRow["state"], currentLocationId: transfer.toLocationId, currentTransferId: null })
+            .where(inArray(units.id, part));
+        }
+      }
+      for (const part of chunks(accepted.map((a) => a.lineId))) {
+        await tx
+          .update(transferItems)
+          .set({ receivedAt: now, receivedBy: actor.userId })
+          .where(inArray(transferItems.id, part));
+      }
+      await appendEvents(
+        tx,
+        accepted.map(({ unit, scan, step }) => ({
+          id: scan.eventId,
+          unitId: unit.id,
+          batchId: unit.batchId,
+          quantity: 1,
+          type: step.event,
+          fromState: unit.state,
+          toState: step.to,
+          locationId: transfer.toLocationId,
+          userId: actor.userId,
+          transferId: transfer.id,
+          occurredAt: scan.occurredAt,
+          deviceId: scan.deviceId ?? null,
+          payload: {
+            transferCode: transfer.code,
+            fromLocationId: transfer.fromLocationId,
+            ...(scan.payload ?? {}),
+          },
+        })),
+      );
+    }
+
+    return outcomes;
+  });
+}
+
 /**
  * One whole pack or roll scanned at the destination. Only packs that were scanned one by one when the transfer was
  * sent can be scanned in. Scanning moves the pack's location to this store. The batch ledger is not touched here: it
@@ -333,6 +559,367 @@ export async function receivePack(
   });
 }
 
+// --- Bottles that were sent as a whole pack or carton -------------------------------------------------------------
+// Dispatch puts every bottle of a whole pack or carton on the transfer as its own line, so a pack or carton label scanned
+// here is resolved to the bottles of it that are on THIS transfer and they are received through receiveUnits (same state
+// change, same events as scanning them one by one). A pack is only taken whole when all of its bottles were sent; when only
+// some were, those bottles were sent individually and are scanned individually. Nothing here returns bottle codes.
+
+async function assertReceiving(conn: DbOrTx, transferId: string, actor: Actor, what: string) {
+  const [t] = await conn.select().from(transfers).where(eq(transfers.id, transferId));
+  if (!t) throw new NotFoundError("Transfer");
+  assertCanReceiveAt(actor, t.toLocationId);
+  assertStatus(t.status, ["RECEIVING"], what);
+  return t;
+}
+
+async function findPackByCode(conn: DbOrTx, packCode: string) {
+  const [row] = await conn
+    .select({
+      id: packs.id,
+      mode: itemTypes.trackingMode,
+      itemName: itemTypes.name,
+      cartonCode: cartons.code,
+    })
+    .from(packs)
+    .innerJoin(itemTypes, eq(itemTypes.id, packs.itemTypeId))
+    .leftJoin(cartons, eq(cartons.id, packs.cartonId))
+    .where(eq(packs.code, packCode));
+  return row ?? null;
+}
+
+/** The bottles a pack holds, how many of them are on this transfer and how many of those are already received. */
+async function bottlePackStats(conn: DbOrTx, transferId: string, packId: string) {
+  const [s] = await conn
+    .select({
+      total: sql<number>`count(*)::int`,
+      onTransfer: sql<number>`count(${transferItems.id})::int`,
+      received: sql<number>`count(${transferItems.receivedAt})::int`,
+    })
+    .from(units)
+    .leftJoin(transferItems, and(eq(transferItems.unitId, units.id), eq(transferItems.transferId, transferId)))
+    .where(eq(units.packId, packId));
+  return { total: s?.total ?? 0, onTransfer: s?.onTransfer ?? 0, received: s?.received ?? 0 };
+}
+
+/** A pack of bottles scanned at the destination, waiting for the receiver to say whether it is intact. */
+export interface BottlePackReceipt {
+  code: string;
+  itemName: string;
+  /** Bottles in the pack (all of them were sent on this transfer). */
+  bottles: number;
+  /** Bottles of it already received, by an earlier scan of the pack or of the bottles. */
+  received: number;
+  cartonCode: string | null;
+}
+
+export type PackLabelScan =
+  | { kind: "packs"; result: ReceivePackResult }
+  | { kind: "bottles"; pack: BottlePackReceipt };
+
+/**
+ * A pack or roll label scanned in Receive. A pack of bulk stock is received straight away (receivePack). A pack of
+ * bottles is NOT: the receiver first says whether it arrived intact (receiveBottlePack), so this only checks that it
+ * belongs here and describes it.
+ */
+export async function scanPackLabel(
+  transferId: string,
+  packInput: string,
+  actor: Actor,
+  conn: DbOrTx = db(),
+): Promise<PackLabelScan> {
+  const packCode = parsePackCode(packInput);
+  if (!packCode) throw new ValidationError("That is not a pack label. Scan the PK label on the pack or roll");
+  const pack = await findPackByCode(conn, packCode);
+  if (!pack) throw new ValidationError(`${packCode} is not in the system`);
+  if (pack.mode === "QUANTITY") return { kind: "packs", result: await receivePack(transferId, packCode, actor, conn) };
+
+  await assertReceiving(conn, transferId, actor, "receive items");
+  const s = await bottlePackStats(conn, transferId, pack.id);
+  if (s.onTransfer === 0) {
+    throw new WrongTransferError(`${packCode} is not on this transfer. Check the slip and the destination`);
+  }
+  if (s.onTransfer < s.total) {
+    throw new ValidationError(
+      `Only ${s.onTransfer} of the ${s.total} bottles in ${packCode} were sent. Scan those bottles one by one`,
+    );
+  }
+  return {
+    kind: "bottles",
+    pack: { code: packCode, itemName: pack.itemName, bottles: s.total, received: s.received, cartonCode: pack.cartonCode ?? null },
+  };
+}
+
+export interface ReceiveBottlePackResult {
+  status: "received" | "duplicate";
+  packCode: string;
+  itemName: string;
+  /** Bottles received by this call. */
+  newlyReceived: number;
+  /** Bottles of the pack received so far, and how many it holds. */
+  arrived: number;
+  total: number;
+  cartonCode: string | null;
+  scanned: number;
+  expected: number;
+}
+
+/**
+ * Receives a pack of bottles. `arrived` is how many of its bottles reached the destination; leave it out (null) when the
+ * pack is intact and all of them did. When fewer arrived, that many of the pack's bottles are received and the rest stay
+ * unscanned, so closing reports them missing like any other unscanned bottle. Which bottles are the missing ones is not
+ * known (nobody scanned them), so they are taken in serial order and the event notes that the count came from the pack.
+ * `arrived` counts the whole pack, bottles already received included, so confirming the same pack again is safe.
+ */
+export async function receiveBottlePack(
+  transferId: string,
+  packInput: string,
+  arrived: number | null,
+  actor: Actor,
+  conn: DbOrTx = db(),
+): Promise<ReceiveBottlePackResult> {
+  const packCode = parsePackCode(packInput);
+  if (!packCode) throw new ValidationError("That is not a pack label. Scan the PK label on the pack");
+  const pack = await findPackByCode(conn, packCode);
+  if (!pack) throw new ValidationError(`${packCode} is not in the system`);
+  if (pack.mode !== "SERIAL") throw new ValidationError(`${packCode} is a pack of bulk stock, not bottles`);
+
+  await assertReceiving(conn, transferId, actor, "receive items");
+  const s = await bottlePackStats(conn, transferId, pack.id);
+  if (s.onTransfer === 0) throw new WrongTransferError(`${packCode} is not on this transfer. Check the slip and the destination`);
+  if (s.onTransfer < s.total) {
+    throw new ValidationError(
+      `Only ${s.onTransfer} of the ${s.total} bottles in ${packCode} were sent. Scan those bottles one by one`,
+    );
+  }
+  if (arrived !== null) {
+    if (!Number.isInteger(arrived) || arrived < 0 || arrived > s.total) {
+      throw new ValidationError(`Enter a whole number of bottles from 0 to ${s.total}`);
+    }
+    if (arrived < s.received) {
+      throw new ValidationError(
+        `${s.received} bottles of ${packCode} are already received, so the number that arrived cannot be lower than that`,
+      );
+    }
+  }
+  const target = arrived ?? s.total;
+  const need = Math.max(0, target - s.received);
+
+  const waiting = await conn
+    .select({ serial: units.serial })
+    .from(units)
+    .innerJoin(transferItems, and(eq(transferItems.unitId, units.id), eq(transferItems.transferId, transferId)))
+    .where(and(eq(units.packId, pack.id), isNull(transferItems.receivedAt)))
+    .orderBy(asc(units.serial));
+  const chosen = waiting.slice(0, need).map((w) => w.serial);
+
+  const base = {
+    packCode,
+    itemName: pack.itemName,
+    total: s.total,
+    cartonCode: pack.cartonCode ?? null,
+  };
+
+  if (chosen.length === 0) {
+    const [c] = await conn
+      .select({
+        expected: sql<number>`count(*) filter (where ${transferItems.unitId} is not null)::int`,
+        scanned: sql<number>`count(*) filter (where ${transferItems.unitId} is not null and ${transferItems.receivedAt} is not null)::int`,
+      })
+      .from(transferItems)
+      .where(eq(transferItems.transferId, transferId));
+    return {
+      ...base,
+      status: "duplicate",
+      newlyReceived: 0,
+      arrived: s.received,
+      scanned: c?.scanned ?? 0,
+      expected: c?.expected ?? 0,
+    };
+  }
+
+  const now = new Date();
+  const payload: Record<string, unknown> = { viaPack: packCode };
+  if (arrived !== null && arrived < s.total) {
+    payload.packArrived = arrived;
+    payload.packSize = s.total;
+  }
+  const outcomes = await receiveUnits(
+    transferId,
+    chosen.map((serial) => ({ eventId: randomUUID(), serial, occurredAt: now, payload })),
+    actor,
+    conn,
+  );
+  const refused = outcomes.find((o) => !o.ok);
+  if (refused && !refused.ok) throw refused.error;
+  const done = outcomes.filter((o): o is { ok: true; result: ReceiveUnitResult } => o.ok);
+  const newly = done.filter((o) => o.result.status === "received").length;
+  const last = done[done.length - 1]?.result;
+  return {
+    ...base,
+    status: "received",
+    newlyReceived: newly,
+    arrived: s.received + newly,
+    scanned: last?.scanned ?? 0,
+    expected: last?.expected ?? 0,
+  };
+}
+
+/** A carton of bottles scanned at the destination: how its packs on this transfer are getting on. Counts only. */
+export interface CartonReceipt {
+  code: string;
+  itemName: string;
+  /** Packs of this carton that were sent on this transfer. */
+  packsOnTransfer: number;
+  /** Of those, packs with at least one bottle received. */
+  packsScanned: number;
+  /** Bottles of this carton that sit outside any pack, were sent here and are not received yet: scanned one by one. */
+  looseBottles: number;
+  /** Every bottle of the carton was sent on this transfer, so the whole carton can be received with one answer. */
+  whole: boolean;
+  /** Bottles of the carton on this transfer, and how many of them are already received. */
+  bottles: number;
+  bottlesReceived: number;
+}
+
+/**
+ * A carton label scanned in Receive. It does not receive anything itself: it checks the carton belongs to this transfer
+ * and opens its checklist, and the packs inside are then scanned one by one (receiveBottlePack). Calling it again gives
+ * the checklist's current numbers.
+ */
+export async function scanCartonLabel(
+  transferId: string,
+  cartonInput: string,
+  actor: Actor,
+  conn: DbOrTx = db(),
+): Promise<CartonReceipt> {
+  const cartonCode = parseCartonCode(cartonInput);
+  if (!cartonCode) throw new ValidationError("That is not a carton label. Scan the CN label on the carton");
+  const [carton] = await conn
+    .select({ id: cartons.id, itemName: itemTypes.name, mode: itemTypes.trackingMode })
+    .from(cartons)
+    .innerJoin(itemTypes, eq(itemTypes.id, cartons.itemTypeId))
+    .where(eq(cartons.code, cartonCode));
+  if (!carton) throw new ValidationError(`${cartonCode} is not in the system`);
+  if (carton.mode !== "SERIAL") {
+    throw new ValidationError(`${cartonCode} holds bulk packs. Scan the label on each pack inside it`);
+  }
+
+  await assertReceiving(conn, transferId, actor, "receive items");
+  const groups = await conn
+    .select({
+      packId: units.packId,
+      total: sql<number>`count(*)::int`,
+      onTransfer: sql<number>`count(${transferItems.id})::int`,
+      received: sql<number>`count(${transferItems.receivedAt})::int`,
+    })
+    .from(units)
+    .leftJoin(transferItems, and(eq(transferItems.unitId, units.id), eq(transferItems.transferId, transferId)))
+    .where(eq(units.cartonId, carton.id))
+    .groupBy(units.packId);
+
+  const onThis = groups.filter((g) => g.onTransfer > 0);
+  if (onThis.length === 0) {
+    throw new WrongTransferError(`${cartonCode} is not on this transfer. Check the slip and the destination`);
+  }
+  const inPacks = onThis.filter((g) => g.packId !== null);
+  const loose = onThis.find((g) => g.packId === null);
+  return {
+    code: cartonCode,
+    itemName: carton.itemName,
+    packsOnTransfer: inPacks.length,
+    packsScanned: inPacks.filter((g) => g.received > 0).length,
+    looseBottles: loose ? loose.onTransfer - loose.received : 0,
+    whole: groups.every((g) => g.onTransfer === g.total),
+    bottles: onThis.reduce((n, g) => n + g.onTransfer, 0),
+    bottlesReceived: onThis.reduce((n, g) => n + g.received, 0),
+  };
+}
+
+export interface ReceiveCartonResult {
+  status: "received" | "duplicate";
+  cartonCode: string;
+  itemName: string;
+  /** Bottles received by this call, and how many the carton holds on this transfer. */
+  newlyReceived: number;
+  bottles: number;
+  scanned: number;
+  expected: number;
+}
+
+/**
+ * A whole carton received with one answer (it arrived intact). Every bottle of it that is on this transfer and not yet
+ * received is received through receiveUnits, the same state change and events as scanning them one by one. Only a carton
+ * whose every bottle was sent on this transfer can be taken whole; otherwise its packs or bottles are scanned.
+ * Nothing here returns bottle codes.
+ */
+export async function receiveCarton(
+  transferId: string,
+  cartonInput: string,
+  actor: Actor,
+  conn: DbOrTx = db(),
+): Promise<ReceiveCartonResult> {
+  const cartonCode = parseCartonCode(cartonInput);
+  if (!cartonCode) throw new ValidationError("That is not a carton label. Scan the CN label on the carton");
+  const [carton] = await conn
+    .select({ id: cartons.id, itemName: itemTypes.name, mode: itemTypes.trackingMode })
+    .from(cartons)
+    .innerJoin(itemTypes, eq(itemTypes.id, cartons.itemTypeId))
+    .where(eq(cartons.code, cartonCode));
+  if (!carton) throw new ValidationError(`${cartonCode} is not in the system`);
+  if (carton.mode !== "SERIAL") {
+    throw new ValidationError(`${cartonCode} holds bulk packs. Scan the label on each pack inside it`);
+  }
+  await assertReceiving(conn, transferId, actor, "receive items");
+
+  const [all] = await conn
+    .select({ n: sql<number>`count(*)::int` })
+    .from(units)
+    .where(eq(units.cartonId, carton.id));
+  const lines = await conn
+    .select({ serial: units.serial, receivedAt: transferItems.receivedAt })
+    .from(units)
+    .innerJoin(transferItems, and(eq(transferItems.unitId, units.id), eq(transferItems.transferId, transferId)))
+    .where(eq(units.cartonId, carton.id))
+    .orderBy(asc(units.serial));
+  if (lines.length === 0) {
+    throw new WrongTransferError(`${cartonCode} is not on this transfer. Check the slip and the destination`);
+  }
+  if (lines.length < (all?.n ?? 0)) {
+    throw new ValidationError(
+      `Only ${lines.length} of the ${all?.n ?? 0} bottles in ${cartonCode} were sent. Scan its packs or bottles one by one`,
+    );
+  }
+
+  const waiting = lines.filter((l) => l.receivedAt === null && l.serial !== null).map((l) => l.serial as string);
+  const counts = async () => {
+    const [c] = await conn
+      .select({
+        expected: sql<number>`count(*) filter (where ${transferItems.unitId} is not null)::int`,
+        scanned: sql<number>`count(*) filter (where ${transferItems.unitId} is not null and ${transferItems.receivedAt} is not null)::int`,
+      })
+      .from(transferItems)
+      .where(eq(transferItems.transferId, transferId));
+    return { scanned: c?.scanned ?? 0, expected: c?.expected ?? 0 };
+  };
+  const base = { cartonCode, itemName: carton.itemName, bottles: lines.length };
+  if (waiting.length === 0) return { ...base, status: "duplicate", newlyReceived: 0, ...(await counts()) };
+
+  const now = new Date();
+  const outcomes = await receiveUnits(
+    transferId,
+    waiting.map((serial) => ({ eventId: randomUUID(), serial, occurredAt: now, payload: { viaCarton: cartonCode } })),
+    actor,
+    conn,
+  );
+  const refused = outcomes.find((o) => !o.ok);
+  if (refused && !refused.ok) throw refused.error;
+  const done = outcomes.filter((o): o is { ok: true; result: ReceiveUnitResult } => o.ok);
+  const newly = done.filter((o) => o.result.status === "received").length;
+  const last = done[done.length - 1]?.result;
+  return { ...base, status: "received", newlyReceived: newly, scanned: last?.scanned ?? 0, expected: last?.expected ?? 0 };
+}
+
 /**
  * Blind count of a QUANTITY batch. It can be corrected until the receipt closes. `countedIn` says whether the
  * receiver counted packs or pieces; it is converted to the unit the line was sent in before it is saved.
@@ -388,7 +975,8 @@ export async function countQuantity(
       lineCount = converted.quantity;
     }
 
-    assertCountPlausible(lineCount, row.dispatched);
+    lineCount = roundQuantity(lineCount);
+    assertCountPlausible(lineCount, row.dispatched, !row.inPieces && acceptsDecimals(row.unit));
     await tx.update(transferItems).set({ quantityReceived: lineCount }).where(eq(transferItems.id, row.itemId));
     return { batchCode: row.batchCode, itemName: row.itemName, counted: lineCount };
   });

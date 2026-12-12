@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import type { DbOrTx, Tx } from "../audit/events";
 import { canWorkAtAnyLocation } from "../auth/permissions";
 import { db } from "../db/client";
@@ -16,6 +16,7 @@ import {
 import type { Actor } from "../domain/types";
 import { generateRequestCode, parseRequestCode } from "../../lib/serial";
 import { pageInfo, type Paged } from "../../lib/pagination";
+import { acceptsDecimals, quantityProblem, roundQuantity } from "../../lib/units";
 import {
   approveRequestSchema,
   closeRequestLineSchema,
@@ -59,6 +60,28 @@ async function assertRequestableItems(conn: DbOrTx, itemTypeIds: readonly string
   }
 }
 
+/**
+ * A request line is whole numbers, except for an item counted in a measured unit (litre, mL, kg), which can be asked for
+ * in parts. Loose pieces are always whole. Returns the lines with float noise rounded away.
+ */
+async function checkLineQuantities<T extends { itemTypeId: string; quantity: number; inPieces: boolean }>(
+  conn: DbOrTx,
+  lines: readonly T[],
+): Promise<T[]> {
+  const rows = await conn
+    .select({ id: itemTypes.id, name: itemTypes.name, unit: itemTypes.unitOfMeasure })
+    .from(itemTypes)
+    .where(inArray(itemTypes.id, lines.map((l) => l.itemTypeId)));
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return lines.map((l) => {
+    const item = byId.get(l.itemTypeId);
+    const quantity = roundQuantity(l.quantity);
+    const problem = quantityProblem(quantity, !l.inPieces && acceptsDecimals(item?.unit));
+    if (problem) throw new ValidationError(`${item?.name ?? "Item"}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+    return { ...l, quantity };
+  });
+}
+
 function parseOrThrow<T>(result: { success: true; data: T } | { success: false; error: { issues: { message: string }[] } }): T {
   if (!result.success) throw new ValidationError(result.error.issues.map((i) => i.message).join("; "));
   return result.data;
@@ -78,6 +101,7 @@ export async function createRequest(rawInput: CreateRequestInput, actor: Actor, 
     if (store.type !== "STORE") throw new ValidationError("Requests can only be sent to a store location");
 
     await assertRequestableItems(tx, input.lines.map((l) => l.itemTypeId));
+    const checkedLines = await checkLineQuantities(tx, input.lines);
 
     let request: typeof stockRequests.$inferSelect;
     try {
@@ -98,7 +122,7 @@ export async function createRequest(rawInput: CreateRequestInput, actor: Actor, 
     }
 
     await tx.insert(stockRequestLines).values(
-      input.lines.map((l) => ({
+      checkedLines.map((l) => ({
         requestId: request.id,
         itemTypeId: l.itemTypeId,
         quantityRequested: l.quantity,
@@ -123,10 +147,11 @@ export async function updateDraftRequest(
     assertWorksAt(actor, request.requestingLocationId, "This request belongs to a different location than yours");
     assertRequestStatus(request.status, ["DRAFT"], "edit");
     await assertRequestableItems(tx, input.lines.map((l) => l.itemTypeId));
+    const checkedLines = await checkLineQuantities(tx, input.lines);
 
     await tx.delete(stockRequestLines).where(eq(stockRequestLines.requestId, request.id));
     await tx.insert(stockRequestLines).values(
-      input.lines.map((l) => ({
+      checkedLines.map((l) => ({
         requestId: request.id,
         itemTypeId: l.itemTypeId,
         quantityRequested: l.quantity,
@@ -273,12 +298,17 @@ export async function approveRequest(requestId: string, rawInput: ApproveRequest
       .where(eq(stockRequestLines.requestId, request.id))
       .for("update");
     const names = await itemNames(tx, lines.map((l) => l.itemTypeId));
+    const unitRows = await tx
+      .select({ id: itemTypes.id, unit: itemTypes.unitOfMeasure })
+      .from(itemTypes)
+      .where(inArray(itemTypes.id, lines.map((l) => l.itemTypeId)));
+    const unitOf = new Map(unitRows.map((r) => [r.id, r.unit]));
 
     const lineIds = new Set(lines.map((l) => l.id));
     if (input.lines.some((l) => !lineIds.has(l.lineId))) {
       throw new ValidationError("One of the lines is not on this request. Reload the page and try again");
     }
-    const decided = new Map(input.lines.map((l) => [l.lineId, l.quantityApproved]));
+    const decided = new Map(input.lines.map((l) => [l.lineId, roundQuantity(l.quantityApproved)]));
     if (lines.some((l) => !decided.has(l.id))) {
       throw new ValidationError("Set a quantity for every item (0 declines an item)");
     }
@@ -289,6 +319,7 @@ export async function approveRequest(requestId: string, rawInput: ApproveRequest
         itemName: names.get(l.itemTypeId) ?? "Item",
         quantityRequested: l.quantityRequested,
         quantityApproved: decided.get(l.id) as number,
+        allowDecimals: !l.inPieces && acceptsDecimals(unitOf.get(l.itemTypeId)),
       })),
     );
 
@@ -462,6 +493,11 @@ export async function listRequests(
   options: {
     requestingLocationId?: string;
     storeLocationId?: string;
+    /** Requests asked by this location or sent to it. */
+    involvingLocationId?: string;
+    /** Created on or after this moment, and before the other. */
+    createdFrom?: Date;
+    createdBefore?: Date;
     statuses?: readonly (typeof stockRequests.$inferSelect)["status"][];
     limit?: number;
     offset?: number;
@@ -471,6 +507,16 @@ export async function listRequests(
   const conditions = [];
   if (options.requestingLocationId) conditions.push(eq(stockRequests.requestingLocationId, options.requestingLocationId));
   if (options.storeLocationId) conditions.push(eq(stockRequests.storeLocationId, options.storeLocationId));
+  if (options.involvingLocationId) {
+    conditions.push(
+      or(
+        eq(stockRequests.requestingLocationId, options.involvingLocationId),
+        eq(stockRequests.storeLocationId, options.involvingLocationId),
+      ),
+    );
+  }
+  if (options.createdFrom) conditions.push(gte(stockRequests.createdAt, options.createdFrom));
+  if (options.createdBefore) conditions.push(lt(stockRequests.createdAt, options.createdBefore));
   if (options.statuses?.length) conditions.push(inArray(stockRequests.status, [...options.statuses]));
 
   const rows = await conn
@@ -487,10 +533,10 @@ export async function listRequests(
     .select({
       requestId: stockRequestLines.requestId,
       lineCount: sql<number>`count(*)::int`,
-      requested: sql<number>`coalesce(sum(${stockRequestLines.quantityRequested}) filter (where not ${stockRequestLines.inPieces}), 0)::int`,
-      approved: sql<number>`coalesce(sum(${stockRequestLines.quantityApproved}) filter (where not ${stockRequestLines.inPieces}), 0)::int`,
-      dispatched: sql<number>`coalesce(sum(${stockRequestLines.quantityDispatched}) filter (where not ${stockRequestLines.inPieces}), 0)::int`,
-      received: sql<number>`coalesce(sum(${stockRequestLines.quantityReceived}) filter (where not ${stockRequestLines.inPieces}), 0)::int`,
+      requested: sql<number>`coalesce(sum(${stockRequestLines.quantityRequested}) filter (where not ${stockRequestLines.inPieces}), 0)::double precision`,
+      approved: sql<number>`coalesce(sum(${stockRequestLines.quantityApproved}) filter (where not ${stockRequestLines.inPieces}), 0)::double precision`,
+      dispatched: sql<number>`coalesce(sum(${stockRequestLines.quantityDispatched}) filter (where not ${stockRequestLines.inPieces}), 0)::double precision`,
+      received: sql<number>`coalesce(sum(${stockRequestLines.quantityReceived}) filter (where not ${stockRequestLines.inPieces}), 0)::double precision`,
       requestedPieces: sql<number>`coalesce(sum(${stockRequestLines.quantityRequested}) filter (where ${stockRequestLines.inPieces}), 0)::int`,
       approvedPieces: sql<number>`coalesce(sum(${stockRequestLines.quantityApproved}) filter (where ${stockRequestLines.inPieces}), 0)::int`,
       dispatchedPieces: sql<number>`coalesce(sum(${stockRequestLines.quantityDispatched}) filter (where ${stockRequestLines.inPieces}), 0)::int`,
@@ -522,6 +568,39 @@ export async function listRequests(
       receivedPieces: t?.receivedPieces ?? 0,
     };
   });
+}
+
+/** How many requests match, without loading them. Same filters as listRequests. */
+export async function countRequests(
+  options: {
+    requestingLocationId?: string;
+    storeLocationId?: string;
+    involvingLocationId?: string;
+    createdFrom?: Date;
+    createdBefore?: Date;
+    statuses?: readonly (typeof stockRequests.$inferSelect)["status"][];
+  } = {},
+  conn: DbOrTx = db(),
+): Promise<number> {
+  const conditions = [];
+  if (options.requestingLocationId) conditions.push(eq(stockRequests.requestingLocationId, options.requestingLocationId));
+  if (options.storeLocationId) conditions.push(eq(stockRequests.storeLocationId, options.storeLocationId));
+  if (options.involvingLocationId) {
+    conditions.push(
+      or(
+        eq(stockRequests.requestingLocationId, options.involvingLocationId),
+        eq(stockRequests.storeLocationId, options.involvingLocationId),
+      ),
+    );
+  }
+  if (options.createdFrom) conditions.push(gte(stockRequests.createdAt, options.createdFrom));
+  if (options.createdBefore) conditions.push(lt(stockRequests.createdAt, options.createdBefore));
+  if (options.statuses?.length) conditions.push(inArray(stockRequests.status, [...options.statuses]));
+  const [{ total }] = await conn
+    .select({ total: sql<number>`count(*)::int` })
+    .from(stockRequests)
+    .where(conditions.length ? and(...conditions) : undefined);
+  return total;
 }
 
 /** One page (20 rows) of requests, newest first, plus the total that match. */

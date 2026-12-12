@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FormDialogProvider } from "@/components/forms/FormDialog";
 import { Modal } from "@/components/ui/Modal";
 import { ResolveForm } from "./ResolveForm";
@@ -20,6 +20,8 @@ export interface TraceItem {
   outstanding: number;
   /** The outstanding quantity is loose pieces, not packs. */
   inPieces: boolean;
+  /** The line is counted in a measured unit, so a part of it can be resolved. */
+  acceptsParts: boolean;
 }
 
 interface Props {
@@ -28,6 +30,8 @@ interface Props {
   /** May open the full bottle history report. */
   canSeeHistory: boolean;
   otherLocations: { id: string; name: string }[];
+  /** Open the pop-up as soon as the page loads (arriving from a label scan). Happens once; the `item` link param is then dropped. */
+  autoOpen?: boolean;
 }
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "");
@@ -36,9 +40,10 @@ const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString("en-GB"
  * "Trace" on one open discrepancy. The pop-up shows what happened to the item, step by step, and below it
  * the resolve form (for roles that may resolve). The timeline is fetched when the pop-up opens.
  */
-export function TraceButton({ item, canResolve, canSeeHistory, otherLocations }: Props) {
+export function TraceButton({ item, canResolve, canSeeHistory, otherLocations, autoOpen = false }: Props) {
   const [open, setOpen] = useState(false);
   const [trace, setTrace] = useState<TraceView | null | "loading">("loading");
+  const autoOpened = useRef(false);
 
   async function show() {
     setOpen(true);
@@ -49,6 +54,24 @@ export function TraceButton({ item, canResolve, canSeeHistory, otherLocations }:
       setTrace(null);
     }
   }
+
+  // Arriving with ?item=<serial>: open this row's pop-up once, then take the param out of the address so a refresh
+  // or a copied link does not pop it open again.
+  useEffect(() => {
+    if (!autoOpen || autoOpened.current) return;
+    autoOpened.current = true;
+    void show();
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("item")) {
+        url.searchParams.delete("item");
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    } catch {
+      // Leaving the param in the address is harmless.
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoOpen]);
 
   const name = item.serial ?? item.batchCode;
 
@@ -147,6 +170,7 @@ export function TraceButton({ item, canResolve, canSeeHistory, otherLocations }:
                     isSerial={item.serial !== null}
                     outstanding={item.outstanding}
                     inPieces={item.inPieces}
+                    acceptsParts={item.acceptsParts}
                     destinationName={item.toName}
                     otherLocations={otherLocations}
                   />

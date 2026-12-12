@@ -17,6 +17,7 @@ import {
   type SubmitCountInput,
 } from "../../types/stock-counts";
 import { isPackUnit } from "../../lib/pack-size";
+import { acceptsDecimals, quantityProblem, roundQuantity } from "../../lib/units";
 import { pageInfo, type Paged } from "../../lib/pagination";
 
 // Periodic stock counts for bulk items (corrections C7). The attendant counts first, blind; the expected
@@ -50,7 +51,7 @@ async function lockAndBalance(tx: Tx, locationId: string, batchIds: readonly str
     select batch_id, on_hand from consumables.v_quantity_balance
     where location_id = ${locationId} and batch_id in (${idList})
   `);
-  for (const r of rows) balances.set(r.batch_id, r.on_hand);
+  for (const r of rows) balances.set(r.batch_id, roundQuantity(r.on_hand));
   return balances;
 }
 
@@ -181,6 +182,14 @@ export async function submitCount(rawInput: SubmitCountInput, actor: Actor, conn
       if (line.countedPieces != null && !(isPackUnit(f.unit) && f.packSize > 1) && (loose.get(line.batchId) ?? 0) === 0) {
         throw new ValidationError(`${f.itemName} (${f.code}) has no loose pieces to count: it is counted in ${f.unit}`);
       }
+      // Whole numbers, except for an item counted in a measured unit (litre, mL, kg), which can be counted in parts.
+      if (line.counted != null) {
+        const problem = quantityProblem(roundQuantity(line.counted), acceptsDecimals(f.unit), { allowZero: true });
+        if (problem) throw new ValidationError(`${f.itemName} (${f.code}): ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+      }
+      if (line.countedPieces != null && !Number.isInteger(line.countedPieces)) {
+        throw new ValidationError(`${f.itemName} (${f.code}): loose pieces are counted as whole numbers`);
+      }
     }
 
     let count: typeof stockCounts.$inferSelect;
@@ -200,7 +209,7 @@ export async function submitCount(rawInput: SubmitCountInput, actor: Actor, conn
       input.lines.map((l) => ({
         countId: count.id,
         batchId: l.batchId,
-        countedQuantity: l.counted ?? null,
+        countedQuantity: l.counted == null ? null : roundQuantity(l.counted),
         expectedQuantity: balances.get(l.batchId) ?? 0,
         countedPieces: l.countedPieces ?? null,
         expectedPieces: loose.get(l.batchId) ?? 0,
@@ -261,7 +270,8 @@ export async function postCount(
     const balances = await lockAndBalance(tx, count.locationId, lines.map((l) => l.batchId));
     const loose = await loosePiecesAt(tx, count.locationId, lines.map((l) => l.batchId));
     const moved = lines.filter(
-      (l) => (balances.get(l.batchId) ?? 0) !== l.expected || (loose.get(l.batchId) ?? 0) !== l.expectedPieces,
+      (l) =>
+        (balances.get(l.batchId) ?? 0) !== roundQuantity(l.expected) || (loose.get(l.batchId) ?? 0) !== l.expectedPieces,
     );
     if (moved.length > 0) {
       for (const l of moved) {
@@ -479,8 +489,37 @@ export function canSeeCount(actor: Pick<Actor, "role" | "homeLocationId">, locat
   return canWorkAtAnyLocation(actor.role) || actor.homeLocationId === locationId;
 }
 
+/** What the count history can be narrowed to. Every part is optional. `to` is exclusive (the start of the day after the last day wanted). */
+export interface CountListFilter {
+  from?: Date;
+  to?: Date;
+  status?: string;
+  countedBy?: string;
+}
+
+const STATUSES: readonly string[] = ["OPEN", "POSTED", "CANCELLED"];
+
+function countFilterWhere(locationId: string, filter: CountListFilter) {
+  const conditions = [eq(stockCounts.locationId, locationId)];
+  if (filter.from) conditions.push(gte(stockCounts.countedAt, filter.from));
+  if (filter.to) conditions.push(lt(stockCounts.countedAt, filter.to));
+  if (filter.status && STATUSES.includes(filter.status)) conditions.push(eq(stockCounts.status, filter.status as StockCountStatus));
+  if (filter.countedBy) conditions.push(eq(stockCounts.countedBy, filter.countedBy));
+  return and(...conditions);
+}
+
+/** The people who have counted at a location, for the "Counted by" filter. */
+export async function listCounters(locationId: string, conn: DbOrTx = db()) {
+  return conn
+    .selectDistinct({ id: users.id, name: users.name })
+    .from(stockCounts)
+    .innerJoin(users, eq(users.id, stockCounts.countedBy))
+    .where(eq(stockCounts.locationId, locationId))
+    .orderBy(asc(users.name));
+}
+
 /** The most recent counts at a location, newest first. */
-export async function listRecentCounts(locationId: string, limit = 10, conn: DbOrTx = db(), offset = 0) {
+export async function listRecentCounts(locationId: string, limit = 10, conn: DbOrTx = db(), offset = 0, filter: CountListFilter = {}) {
   const rows = await conn
     .select({
       id: stockCounts.id,
@@ -492,25 +531,26 @@ export async function listRecentCounts(locationId: string, limit = 10, conn: DbO
     })
     .from(stockCounts)
     .innerJoin(users, eq(users.id, stockCounts.countedBy))
-    .where(eq(stockCounts.locationId, locationId))
+    .where(countFilterWhere(locationId, filter))
     .orderBy(desc(stockCounts.countedAt), desc(stockCounts.id))
     .limit(limit)
     .offset(offset);
   return rows;
 }
 
-/** One page (20 counts) at a location, newest first, plus the total. */
+/** One page (20 counts) at a location, newest first, plus the total. The filter narrows the list and the total. */
 export async function listCountsPage(
   locationId: string,
   page: number,
+  filter: CountListFilter = {},
   conn: DbOrTx = db(),
 ): Promise<Paged<Awaited<ReturnType<typeof listRecentCounts>>[number]>> {
   const [{ total }] = await conn
     .select({ total: sql<number>`count(*)::int` })
     .from(stockCounts)
-    .where(eq(stockCounts.locationId, locationId));
+    .where(countFilterWhere(locationId, filter));
   const info = pageInfo(page, total);
-  const rows = await listRecentCounts(locationId, info.pageSize, conn, info.offset);
+  const rows = await listRecentCounts(locationId, info.pageSize, conn, info.offset, filter);
   return { ...info, rows };
 }
 

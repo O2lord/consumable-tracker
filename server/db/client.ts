@@ -19,9 +19,12 @@ export function sql() {
     connect_timeout: 10,
     // Keep idle sockets alive so a dead connection is noticed sooner.
     keep_alive: 30,
-    // Close connections idle for 20s, so a socket the pooler or network has silently dropped
-    // (laptop sleep, Wi-Fi change) is never reused. This is what prevents the minutes-long hang + ECONNRESET.
-    idle_timeout: 20,
+    // Close connections idle for 60s. This was 20s so that a socket the pooler or network had silently dropped
+    // (laptop sleep, Wi-Fi change) was never reused, but it also meant a new TLS and auth handshake to the database
+    // after every short pause. The profile query now retries on a fresh pool (see server/auth/session.ts) and TCP
+    // keep-alive notices dead sockets, so a longer limit is safe. If the minutes-long hang + ECONNRESET returns,
+    // lower this again.
+    idle_timeout: 60,
     // Recycle every connection after 30 minutes at most.
     max_lifetime: 60 * 30,
   }));

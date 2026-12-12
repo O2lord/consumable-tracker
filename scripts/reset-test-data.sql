@@ -1,8 +1,11 @@
 -- RESET TEST DATA. Run by hand, once, BEFORE real patient data goes in. Never as a migration.
 --
 -- What it clears (everything created by using the app):
---   events (the ledger), links, units, batches, deliveries, packs (pack labels),
+--   events (the ledger), links, units, batches, deliveries, cartons, packs (pack labels),
 --   transfers + items + batch parts + item packs, stock requests + lines, stock counts + lines,
+--   conversions + their lines (lab conversions),
+--   issue and collection registers + the day-code counters,
+--   specimen handoffs + their return requests, worksheet results (all hang off the registers/units),
 --   investigation_imports, sync_log.
 -- What it keeps (setup you entered through the admin screens):
 --   users, roles, locations, item_types, void_reasons, test_catalog, test_standard_items, issue_policies,
@@ -49,9 +52,18 @@ union all select 'stock_requests', count(*) from consumables.stock_requests
 union all select 'investigation_imports', count(*) from consumables.investigation_imports
 union all select 'deliveries', count(*) from consumables.deliveries
 union all select 'packs', count(*) from consumables.packs
+union all select 'cartons', count(*) from consumables.cartons
 union all select 'transfer_item_packs', count(*) from consumables.transfer_item_packs
 union all select 'stock_counts', count(*) from consumables.stock_counts
 union all select 'stock_count_lines', count(*) from consumables.stock_count_lines
+union all select 'conversions', count(*) from consumables.conversions
+union all select 'conversion_lines', count(*) from consumables.conversion_lines
+union all select 'issue_register_entries', count(*) from consumables.issue_register_entries
+union all select 'collection_register_entries', count(*) from consumables.collection_register_entries
+union all select 'collection_day_counters', count(*) from consumables.collection_day_counters
+union all select 'specimen_handoffs', count(*) from consumables.specimen_handoffs
+union all select 'handoff_return_requests', count(*) from consumables.handoff_return_requests
+union all select 'worksheet_results', count(*) from consumables.worksheet_results
 union all select 'sync_log', count(*) from consumables.sync_log;
 
 alter table consumables.events disable trigger events_no_truncate;
@@ -59,15 +71,26 @@ alter table consumables.events disable trigger events_no_truncate;
 -- One statement, no CASCADE: if a table we are keeping points at one of these, Postgres refuses and
 -- the transaction rolls back, instead of silently deleting setup data.
 truncate table
+  consumables.handoff_return_requests,
+  consumables.specimen_handoffs,
+  consumables.worksheet_results,
+  consumables.issue_register_entries,
+  consumables.collection_register_entries,
+  consumables.collection_day_counters,
+  consumables.conversion_lines,
+  consumables.conversions,
   consumables.events,
   consumables.links,
   consumables.units,
   consumables.transfer_batch_parts,
+  consumables.transfer_carton_parts,
+  consumables.transfer_pack_parts,
   consumables.transfer_items,
   consumables.transfers,
   consumables.batches,
   consumables.deliveries,
   consumables.packs,
+  consumables.cartons,
   consumables.transfer_item_packs,
   consumables.stock_count_lines,
   consumables.stock_counts,

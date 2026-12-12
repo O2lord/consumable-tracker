@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { ActionForm } from "@/components/forms/ActionForm";
 import { ScanSession } from "@/components/scanner/ScanSession";
 import { Field } from "@/components/ui/Field";
@@ -9,12 +10,16 @@ import { ProgressDonut } from "@/components/ui/ProgressDonut";
 import { inputClass } from "@/components/ui/styles";
 import { partLetter } from "@/lib/part-letter";
 import { describeHolding, isPackUnit } from "@/lib/pack-size";
-import { isValidBatchCode, isValidCartonCode, normalizeCode } from "@/lib/serial";
+import { acceptsDecimals, formatQuantity } from "@/lib/units";
+import { isValidBatchCode, isValidCartonCode, isValidPackCode, normalizeCode, parseSerial } from "@/lib/serial";
+import { useBottleOutbox } from "@/offline/use-bottle-outbox";
+import { useSettledRefresh } from "@/offline/use-settled-refresh";
 import type { FormState } from "@/components/forms/form-state";
 import type { ScanOutcome } from "@/components/scanner/ScanFeedback";
 import type { DispatchBatchInfo, DispatchScanResult } from "@/types/dispatch-scan";
 import {
   lookupBatchAction,
+  scanBottlesAction,
   scanDispatchAction,
   sendWholeCartonAction,
   sendWholePackAction,
@@ -32,6 +37,8 @@ interface Props {
   /** Loose pieces on the draft, kept apart from `bulkTotal` (packs). */
   pieceTotal: number;
   bottles: { id: string; serial: string; itemName: string }[];
+  /** Whole cartons and packs of bottles on the draft. Their bottles are not listed one by one. */
+  containers: { kind: "carton" | "pack"; code: string; itemName: string; bottles: number }[];
   bulk: { id: string; batchCode: string; itemName: string; quantity: number; inPieces: boolean }[];
 }
 
@@ -70,6 +77,7 @@ export function DraftBuilder({
   bulkTotal,
   pieceTotal,
   bottles,
+  containers,
   bulk,
 }: Props) {
   // The box or pack scanned last. Bottles are checked against it until the person is done with that box.
@@ -84,6 +92,29 @@ export function DraftBuilder({
   const [packNote, setPackNote] = useState<{ text: string; ok: boolean; undoId?: string } | null>(null);
   // True while a whole carton or pack is being added, so a double tap cannot add it twice.
   const [pending, setPending] = useState(false);
+  const router = useRouter();
+  // The pack that bottles are being checked against, kept where the outbox callback can read it.
+  const activePackRef = useRef<string | null>(null);
+
+  // Bottles are answered on the device and sent to the server in groups (see offline/use-bottle-outbox.ts).
+  const outbox = useBottleOutbox({
+    transferId,
+    send: (scans) => scanBottlesAction(transferId, scans),
+    onConfirmed: (response, waiting) => {
+      // Re-base the open box's count on what the server now has, plus the bottles still waiting behind this group.
+      setActive((prev) => {
+        if (!prev || !(prev.batchCode in response.batchCounts)) return prev;
+        const onDraft = response.batchCounts[prev.batchCode] + waiting.filter((s) => s.batch === prev.batchCode).length;
+        const pack =
+          prev.pack && activePackRef.current
+            ? { ...prev.pack, onDraft: Math.max(0, Math.min(prev.pack.piecesPerPack, prev.pack.onDraft + (onDraft - prev.onDraft))) }
+            : prev.pack;
+        return { ...prev, onDraft, pack };
+      });
+    },
+  });
+  // One refresh of the page's own numbers after scanning pauses and nothing is waiting, not one per bottle.
+  const markChanged = useSettledRefresh({ refresh: () => router.refresh(), settled: outbox.pending === 0 });
 
   const bottleBatch = active?.trackingMode === "SERIAL" ? active.batchCode : null;
   const bulkBatch = active?.trackingMode === "QUANTITY" ? active : null;
@@ -104,6 +135,9 @@ export function DraftBuilder({
   const scannedPack = sendingPieces ? (active?.pack ?? null) : null;
   // Sending bottles out of one pack: bottles are checked against this pack until the person picks something else.
   const activePackCode = sendingPieces && bottleBatch && active?.pack ? active.pack.code : null;
+  useEffect(() => {
+    activePackRef.current = activePackCode;
+  }, [activePackCode]);
   // The whole carton can go when nothing has left it and it is not already on the draft.
   const canSendWholeCarton = carton !== null && carton.intact && carton.onDraft < carton.total;
   // Each level counts the level below it: a box counts cartons, a carton counts packs, a pack counts bottles.
@@ -125,10 +159,34 @@ export function DraftBuilder({
       : bulkBatch.piecesAvailable
     : 0;
 
+  // Moves the open box's (and open pack's) count by one, so the number follows the person's hands at once.
+  function bump(delta: 1 | -1, batch: string | null) {
+    setActive((prev) => {
+      if (!prev || prev.batchCode !== batch) return prev;
+      const pack =
+        prev.pack && activePackRef.current
+          ? { ...prev.pack, onDraft: Math.max(0, Math.min(prev.pack.piecesPerPack, prev.pack.onDraft + delta)) }
+          : prev.pack;
+      return { ...prev, onDraft: Math.max(0, prev.onDraft + delta), pack };
+    });
+  }
+
   async function handleScan(value: string): Promise<DispatchScanResult> {
     const isBoxLabel = isValidBatchCode(normalizeCode(value));
     const isCartonLabel = isValidCartonCode(value);
     setPackNote(null);
+
+    // A bottle label needs no answer from the server to be accepted: it goes in the outbox and the screen moves on.
+    // The server checks it with the group (wrong box, not in stock, already elsewhere) and any refusal is listed below.
+    const serial = isBoxLabel || isCartonLabel || isValidPackCode(value) ? null : parseSerial(value);
+    if (serial) {
+      if (outbox.enqueue({ serial, batch: bottleBatch, pack: activePackCode }) === "duplicate") {
+        return { kind: "duplicate", message: `${serial} is already on this transfer` };
+      }
+      bump(1, bottleBatch);
+      return { kind: "ok", message: `Scanned ${serial}`, undoId: `serial:${serial}` };
+    }
+
     const result = await scanDispatchAction(transferId, code, value, bottleBatch, sendingPacks, activePackCode);
     if (result.batch) {
       setActive(result.batch);
@@ -159,11 +217,25 @@ export function DraftBuilder({
   }
 
   async function handleUndo(itemId: string): Promise<ScanOutcome> {
+    if (itemId.startsWith("serial:")) {
+      const serial = itemId.slice("serial:".length);
+      const gone = outbox.cancel(serial);
+      if (gone.kind === "removed") {
+        // Not sent yet: taking it out of the outbox is the whole undo.
+        bump(-1, gone.scan.batch);
+        return { kind: "ok", message: `Removed ${serial}` };
+      }
+      // On its way or already on the draft: let the server finish with it, then take it off by its label.
+      await outbox.drain();
+    }
     const outcome = await undoItemAction(transferId, code, itemId);
-    if (outcome.kind !== "error" && active) {
-      // Re-read whatever the screen is on (its pack, carton or box), so the counts stay right and the step is kept.
-      const fresh = await lookupBatchAction(transferId, active.pack?.code ?? active.carton?.code ?? active.batchCode);
-      if (fresh) setActive(fresh);
+    if (outcome.kind !== "error") {
+      outbox.resetConfirmed();
+      if (active) {
+        // Re-read whatever the screen is on (its pack, carton or box), so the counts stay right and the step is kept.
+        const fresh = await lookupBatchAction(transferId, active.pack?.code ?? active.carton?.code ?? active.batchCode);
+        if (fresh) setActive({ ...fresh, onDraft: fresh.onDraft + outbox.pendingFor(fresh.batchCode) });
+      }
     }
     return outcome;
   }
@@ -215,7 +287,9 @@ export function DraftBuilder({
     return result;
   }
 
-  const draftCount = bulk.length + bottles.length;
+  const draftCount = bulk.length + containers.length + bottles.length;
+  // What the server has (the page's figure, or the last group's if that is newer) plus what is still waiting here.
+  const bottlesShown = Math.max(bottleCount, outbox.confirmed?.serialCount ?? 0) + outbox.pending;
 
   // Shown inside the progress card, or on its own when the card is not shown.
   const earlierNote = active?.earlierBatch ? (
@@ -223,7 +297,7 @@ export function DraftBuilder({
       Batch <span className="font-mono font-semibold">{active.earlierBatch.batchCode}</span> of this item expires
       sooner ({active.earlierBatch.expiryDate}
       {active.expiryDate ? ` instead of ${active.expiryDate}` : ", and this one has no expiry date"}) and still has{" "}
-      {active.earlierBatch.available} available here. Consider sending that one first.
+      {formatQuantity(active.earlierBatch.available)} available here. Consider sending that one first.
     </p>
   ) : null;
 
@@ -256,6 +330,12 @@ export function DraftBuilder({
       >
         Start scan
       </button>
+      {!scanning && outbox.pending > 0 ? (
+        <p role="status" className="text-sm text-brand">
+          Sending {outbox.pending.toLocaleString("en-GB")} bottle{outbox.pending === 1 ? "" : "s"}. Wait for this to finish
+          before you confirm dispatch.
+        </p>
+      ) : null}
 
       {scanning ? (
         <Modal title="Scan items to send" onClose={() => setScanning(false)}>
@@ -532,7 +612,48 @@ export function DraftBuilder({
               </p>
             )}
 
-            <ScanSession compact label={scanLabel} onScan={handleScan} onUndo={handleUndo} />
+            <ScanSession compact label={scanLabel} onScan={handleScan} onUndo={handleUndo} onChanged={markChanged} />
+
+            {outbox.pending > 0 ? (
+              <p role="status" className="text-sm text-brand">
+                Sending {outbox.pending.toLocaleString("en-GB")} bottle{outbox.pending === 1 ? "" : "s"} to the draft...
+                {outbox.trouble ? <span className="text-warn"> {outbox.trouble}</span> : null}
+              </p>
+            ) : null}
+
+            {outbox.alreadyOn > 0 ? (
+              <p className="flex flex-wrap items-center gap-3 text-sm text-warn">
+                {outbox.alreadyOn.toLocaleString("en-GB")} bottle{outbox.alreadyOn === 1 ? " was" : "s were"} already on this draft
+                <button type="button" onClick={outbox.clearAlreadyOn} className={textButtonClass}>
+                  Dismiss
+                </button>
+              </p>
+            ) : null}
+
+            {outbox.refused.length > 0 ? (
+              <section role="alert" className="flex flex-col gap-2 rounded-xl border border-bad bg-page p-3 text-sm">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="font-medium text-bad">
+                    {outbox.refused.length.toLocaleString("en-GB")} bottle{outbox.refused.length === 1 ? " was" : "s were"} not added
+                  </p>
+                  <button type="button" onClick={outbox.clearRefused} className={textButtonClass}>
+                    Dismiss all
+                  </button>
+                </div>
+                <ul className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                  {outbox.refused.map((r) => (
+                    <li key={r.id} className="flex items-start justify-between gap-3">
+                      <span>
+                        <span className="font-mono font-semibold">{r.serial}</span> <span className="text-bad">{r.message}</span>
+                      </span>
+                      <button type="button" onClick={() => outbox.dismissRefused(r.id)} className={textButtonClass}>
+                        Dismiss
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
 
             {packNote ? (
               <div className="flex flex-wrap items-center gap-3">
@@ -595,7 +716,7 @@ export function DraftBuilder({
                                   : ""
                             } Adding the same batch again replaces its quantity.`
                           : `${bulkBatch.piecesAvailable.toLocaleString("en-GB")} pieces available. If the loose pieces run out, a pack is opened for the rest. Adding the same batch again replaces its quantity.`
-                        : `${bulkBatch.available} available. Adding the same batch again replaces its quantity.`
+                        : `${formatQuantity(bulkBatch.available)} available. Adding the same batch again replaces its quantity.`
                     }
                   >
                     <div className={piecesForm ? "flex flex-wrap items-center gap-2" : undefined}>
@@ -612,11 +733,11 @@ export function DraftBuilder({
                         key={formInPieces ? "pieces" : "stock"}
                         name="quantity"
                         type="number"
-                        min={1}
+                        min={!formInPieces && acceptsDecimals(bulkBatch.unit) ? 0 : 1}
                         max={formInPieces ? piecesMax : bulkBatch.available}
-                        step={1}
+                        step={!formInPieces && acceptsDecimals(bulkBatch.unit) ? "any" : 1}
                         required
-                        inputMode="numeric"
+                        inputMode={!formInPieces && acceptsDecimals(bulkBatch.unit) ? "decimal" : "numeric"}
                         autoFocus
                         placeholder={piecesForm ? "Pieces" : undefined}
                         className={piecesForm ? `${inputClass} w-32` : inputClass}
@@ -637,8 +758,18 @@ export function DraftBuilder({
                         <span className="font-mono">{b.batchCode}</span> {b.itemName}
                       </span>
                       <span className="font-medium">
-                        {b.quantity.toLocaleString("en-GB")}
+                        {formatQuantity(b.quantity)}
                         {b.inPieces ? (b.quantity === 1 ? " piece" : " pieces") : ""}
+                      </span>
+                    </li>
+                  ))}
+                  {containers.slice(0, PREVIEW_ROWS).map((c) => (
+                    <li key={c.code} className="flex justify-between gap-3">
+                      <span>
+                        <span className="font-mono">{c.code}</span> {c.itemName}
+                      </span>
+                      <span className="font-medium">
+                        {c.kind === "carton" ? "Carton" : "Pack"}, {c.bottles.toLocaleString("en-GB")} bottles
                       </span>
                     </li>
                   ))}
@@ -648,7 +779,7 @@ export function DraftBuilder({
                       <span className="text-zinc-500">{b.itemName}</span>
                     </li>
                   ))}
-                  {bulk.length > PREVIEW_ROWS || bottles.length > PREVIEW_ROWS ? (
+                  {bulk.length > PREVIEW_ROWS || containers.length > PREVIEW_ROWS || bottles.length > PREVIEW_ROWS ? (
                     <li className="mt-1 text-zinc-500">The full list is on the transfer page after you close this.</li>
                   ) : null}
                 </ul>
@@ -657,20 +788,21 @@ export function DraftBuilder({
 
             <div className="flex items-center justify-between gap-3 border-t border-line pt-4">
               <p className="text-sm font-medium">
-                Draft total: {bottleCount} bottle{bottleCount === 1 ? "" : "s"}
-                {bulkTotal > 0 ? ` · ${bulkTotal} bulk unit${bulkTotal === 1 ? "" : "s"}` : ""}
+                Draft total: {bottlesShown} bottle{bottlesShown === 1 ? "" : "s"}
+                {bulkTotal > 0 ? ` · ${formatQuantity(bulkTotal)} bulk unit${bulkTotal === 1 ? "" : "s"}` : ""}
                 {pieceTotal > 0 ? ` · ${pieceTotal.toLocaleString("en-GB")} piece${pieceTotal === 1 ? "" : "s"}` : ""}
               </p>
               <button
                 type="button"
+                disabled={outbox.pending > 0}
                 onClick={() => {
                   setActive(null);
                   setMode("batch");
                   setScanning(false);
                 }}
-                className="rounded-lg bg-brand px-5 py-3 text-base font-semibold text-brand-ink hover:brightness-95"
+                className="rounded-lg bg-brand px-5 py-3 text-base font-semibold text-brand-ink hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Done
+                {outbox.pending > 0 ? `Sending ${outbox.pending.toLocaleString("en-GB")}...` : "Done"}
               </button>
             </div>
           </div>

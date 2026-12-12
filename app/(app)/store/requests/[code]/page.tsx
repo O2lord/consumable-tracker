@@ -2,6 +2,8 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { can, canWorkAtAnyLocation } from "@/server/auth/permissions";
 import { listActiveItemTypes, listActiveLocations } from "@/server/services/catalog.service";
+import { formatQuantity, acceptsDecimals } from "@/lib/units";
+import { inLab, labScope } from "@/lib/lab-scope";
 import { getRequestDetail } from "@/server/services/request.service";
 import { REQUEST_STATUS_LABEL } from "@/types/requests";
 import { TRANSFER_STATUS_LABEL } from "@/types/transfers";
@@ -43,9 +45,9 @@ function Qty({ value, line }: { value: number; line: RequestLine }) {
   }
   return (
     <>
-      {value}
+      {formatQuantity(value)}
       <span className="ml-1 text-xs text-muted">{line.unitOfMeasure}</span>
-      <PackEquivalent quantity={value} unit={line.unitOfMeasure} packSize={line.packSize} confirmed={line.packSizeConfirmed} />
+      <PackEquivalent quantity={value} unit={line.unitOfMeasure} packSize={line.packSize} />
     </>
   );
 }
@@ -77,7 +79,17 @@ export default async function RequestPage({ params }: { params: Promise<{ code: 
   const hasOpenBalance = lines.some((l) => l.openBalance > 0);
   const hasDraftTransfer = linked.some((t) => t.status === "DRAFT");
 
-  const items = isDraft && labSide ? (await listActiveItemTypes()).map((i) => ({ id: i.id, name: i.name, unit: i.unitOfMeasure, packSize: i.packSize, packSizeConfirmed: i.packSizeConfirmed })) : [];
+  // A draft offers the asking lab's own items (those with no lab yet stay), plus whatever the draft already lists, so
+  // no saved line loses its name. A request from anywhere else that is not a lab sees every item.
+  const items = await (async () => {
+    if (!(isDraft && labSide)) return [];
+    const [all, locs] = await Promise.all([listActiveItemTypes(), listActiveLocations()]);
+    const scope = labScope(locs.find((l) => l.id === r.requestingLocationId));
+    const listed = new Set(lines.map((l) => l.itemTypeId));
+    return all
+      .filter((i) => inLab(i.labIds, scope) || listed.has(i.id))
+      .map((i) => ({ id: i.id, name: i.name, unit: i.unitOfMeasure, packSize: i.packSize }));
+  })();
 
   // A draft can be moved to another store from the pen beside the location line. Supervisors and admins can also
   // change which location is asking.
@@ -100,12 +112,12 @@ export default async function RequestPage({ params }: { params: Promise<{ code: 
     <div className="flex flex-col gap-6">
       <div>
         <p className="text-sm">
-          <Link href="/store/requests" className="underline">
+          <Link href="/store/transfers?tab=requests" className="underline">
             Stock requests
           </Link>
         </p>
         <div className="mt-1 flex flex-wrap items-center gap-3">
-          <h1 className="font-mono text-xl font-semibold">{r.code}</h1>
+          <h1 className="sr-only">{r.code}</h1>
           <Tag tone={STATUS_TONE[status] ?? "brand"}>{REQUEST_STATUS_LABEL[status] ?? status}</Tag>
         </div>
         <div className="mt-1 text-sm text-zinc-500">
@@ -267,10 +279,10 @@ export default async function RequestPage({ params }: { params: Promise<{ code: 
                         <input
                           name="quantityApproved"
                           type="number"
-                          inputMode="numeric"
+                          inputMode={!l.inPieces && acceptsDecimals(l.unitOfMeasure) ? "decimal" : "numeric"}
                           min={0}
                           max={l.quantityRequested}
-                          step={1}
+                          step={!l.inPieces && acceptsDecimals(l.unitOfMeasure) ? "any" : 1}
                           defaultValue={l.quantityRequested}
                           className={`${inputClass} w-24`}
                           aria-label={`Quantity to approve for ${l.itemName}`}
@@ -339,7 +351,7 @@ export default async function RequestPage({ params }: { params: Promise<{ code: 
                       "Declined"
                     ) : l.openBalance > 0 ? (
                       <Tag tone="warn">
-                        {l.openBalance}
+                        {formatQuantity(l.openBalance)}
                         {l.inPieces ? (l.openBalance === 1 ? " piece" : " pieces") : ""}
                       </Tag>
                     ) : (
@@ -356,7 +368,7 @@ export default async function RequestPage({ params }: { params: Promise<{ code: 
                         compact
                         resetOnSuccess={false}
                         danger
-                confirm={`Close ${l.itemName}? The ${l.openBalance}${l.inPieces ? " pieces" : ""} still to send will not be sent.`}
+                confirm={`Close ${l.itemName}? The ${formatQuantity(l.openBalance)}${l.inPieces ? " pieces" : ""} still to send will not be sent.`}
                         className="flex flex-wrap items-center gap-2"
                       >
                         <input type="hidden" name="requestId" value={r.id} />

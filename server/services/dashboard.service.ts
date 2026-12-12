@@ -54,8 +54,16 @@ export interface LocationHealth extends StockHealthSummary {
   locationName: string;
 }
 
+/**
+ * What the flow chart counts. "issued": items issued to patients or departments and returned (an outlet). "distributed":
+ * items a store sent out to outlets and what the outlets have received since (a store never issues or takes returns).
+ */
+export type FlowKind = "issued" | "distributed";
+
 export interface DashboardInsights {
   range: number;
+  /** Per day. For "distributed", `issued` is the quantity sent out and `returned` the quantity received by outlets. */
+  flowKind: FlowKind;
   flow: DayFlow[];
   states: BottlesByState;
   byLocation: LocationItemRow[];
@@ -65,6 +73,8 @@ export interface DashboardInsights {
   locationIds: string[];
   /** Across every location together, plus the same figures for each location on its own. */
   health: StockHealthSummary & { byLocation: LocationHealth[] };
+  /** Ids of the item types the location (or, for all locations, any location) holds or has held. The widget settings only offer these. */
+  heldItemIds: string[];
   /** Of the transfers dispatched in the range, the share that has been received (with or without a discrepancy). */
   transferReceivedPercent: number | null;
   /** Of the discrepancies seen (resolved in the range plus still open), the share resolved. */
@@ -95,6 +105,10 @@ export async function getDashboardInsights(
     /** A custom range (first and last day, inclusive). It takes the place of `days` when given. */
     custom?: CustomRange;
     outstanding: number;
+    /** "distributed" for a store (only with `locationId`); "issued" when left out, for outlets and the all-locations view. */
+    flowKind?: FlowKind;
+    /** Only this location: its movements, its stock, the transfers sent from or to it. Every location when left out. */
+    locationId?: string;
     scopes?: Partial<InsightScopes>;
     /** Whether bulk quantities are shown as packs or pieces, per widget. Packs when left out. */
     units?: Partial<Record<WidgetKey, QuantityUnit>>;
@@ -110,23 +124,55 @@ export async function getDashboardInsights(
   const dayList = args.custom ? daysBetween(args.custom.from, args.custom.to) : lastDays(args.days, now);
   const { from, until } = rangeBounds(dayList);
   const scopes: InsightScopes = { states: "bottles", locations: "bottles", health: "bottles", ...args.scopes };
+  // One location only, or every location. Each fragment below is empty when there is no location.
+  const loc = args.locationId;
+  // Distribution only makes sense for one store; with no location there is nobody to say who sent what.
+  const flowKind: FlowKind = loc && args.flowKind === "distributed" ? "distributed" : "issued";
+  const only = (fragment: (id: string) => ReturnType<typeof sql>) => (loc ? fragment(loc) : sql``);
 
   const [flowRows, stateRows, locationRows, healthRows, transferRows, discrepancyRows, unverifiedRows, placeRows] =
     await Promise.all([
-      conn.execute<{ day: string; issued: number; returned: number }>(sql`
-        select to_char(e.occurred_at at time zone 'UTC', 'YYYY-MM-DD') as day,
-               coalesce(sum(e.quantity) filter (where e.type = 'ISSUED'), 0)::int as issued,
-               coalesce(sum(e.quantity) filter (where e.type in ('RETURNED', 'RETURNED_UNUSED')), 0)::int as returned
-        from consumables.events e
-        where e.occurred_at >= ${from}::timestamptz
-          and e.occurred_at < ${until}::timestamptz
-          and e.type in ('ISSUED', 'RETURNED', 'RETURNED_UNUSED')
-        group by 1
-      `),
+      flowKind === "distributed"
+        ? conn.execute<{ day: string; issued: number; returned: number }>(sql`
+            -- A store: what it sent out to outlets (by dispatch day) and what those outlets have received (by receipt day).
+            select day,
+                   coalesce(sum(sent), 0)::double precision as issued,
+                   coalesce(sum(received), 0)::double precision as returned
+            from (
+              select to_char(t.dispatched_at at time zone 'UTC', 'YYYY-MM-DD') as day,
+                     ti.quantity_dispatched::double precision as sent,
+                     0::double precision as received
+              from consumables.transfers t
+              join consumables.transfer_items ti on ti.transfer_id = t.id
+              where t.dispatched_at >= ${from}::timestamptz and t.dispatched_at < ${until}::timestamptz
+                ${only((id) => sql`and t.from_location_id = ${id}::uuid`)}
+              union all
+              select to_char(ti.received_at at time zone 'UTC', 'YYYY-MM-DD') as day,
+                     0::double precision as sent,
+                     coalesce(ti.quantity_received, 0)::double precision as received
+              from consumables.transfer_items ti
+              join consumables.transfers t on t.id = ti.transfer_id
+              where ti.received_at >= ${from}::timestamptz and ti.received_at < ${until}::timestamptz
+                ${only((id) => sql`and t.from_location_id = ${id}::uuid`)}
+            ) x
+            group by day
+          `)
+        : conn.execute<{ day: string; issued: number; returned: number }>(sql`
+            select to_char(e.occurred_at at time zone 'UTC', 'YYYY-MM-DD') as day,
+                   coalesce(sum(e.quantity) filter (where e.type = 'ISSUED'), 0)::double precision as issued,
+                   coalesce(sum(e.quantity) filter (where e.type in ('RETURNED', 'RETURNED_UNUSED')), 0)::double precision as returned
+            from consumables.events e
+            where e.occurred_at >= ${from}::timestamptz
+              and e.occurred_at < ${until}::timestamptz
+              and e.type in ('ISSUED', 'RETURNED', 'RETURNED_UNUSED')
+              ${only((id) => sql`and e.location_id = ${id}::uuid`)}
+            group by 1
+          `),
       conn.execute<{ state: string; item_type_id: string; pack_size: number; n: number }>(sql`
         select u.state, u.item_type_id, it.pack_size, count(*)::int as n
         from consumables.units u
         join consumables.item_types it on it.id = u.item_type_id
+        ${only((id) => sql`where u.current_location_id = ${id}::uuid`)}
         group by u.state, u.item_type_id, it.pack_size
       `),
       conn.execute<{ location_id: string; location_name: string; item_type_id: string; item_name: string; pack_size: number; state: string; n: number }>(sql`
@@ -135,6 +181,7 @@ export async function getDashboardInsights(
         join consumables.locations l on l.id = u.current_location_id
         join consumables.item_types it on it.id = u.item_type_id
         where u.state in ('IN_STOCK', 'ISSUED', 'RETURNED')
+          ${only((id) => sql`and u.current_location_id = ${id}::uuid`)}
         group by l.id, l.name, it.id, it.name, it.pack_size, u.state
         order by l.name, it.name
       `),
@@ -154,16 +201,21 @@ export async function getDashboardInsights(
           select current_location_id as location_id, item_type_id, count(*)::int as on_hand
           from consumables.units where state = 'IN_STOCK' group by 1, 2
         ),
+        -- Every item a location has ever had a bottle of, so one that has run out still shows (as 0) but one it never
+        -- stocked does not.
+        serial_seen as (
+          select distinct current_location_id as location_id, item_type_id from consumables.units
+        ),
         bulk as (
-          select location_id, item_type_id, greatest(sum(on_hand), 0)::int as on_hand
+          select location_id, item_type_id, greatest(sum(on_hand), 0)::double precision as on_hand
           from consumables.v_quantity_balance group by 1, 2
         )
         select l.id as location_id,
                l.name as location_name,
                it.id as item_type_id,
                it.name as item_name,
-               it.reorder_level,
-               (coalesce(s.on_hand, 0) + coalesce(b.on_hand, 0))::int as on_hand,
+               it.reorder_level::double precision as reorder_level,
+               (coalesce(s.on_hand, 0) + coalesce(b.on_hand, 0))::double precision as on_hand,
                it.unit_of_measure as unit,
                it.pack_size,
                it.pack_size_confirmed,
@@ -171,8 +223,11 @@ export async function getDashboardInsights(
         from consumables.locations l
         cross join consumables.item_types it
         left join serial s on s.location_id = l.id and s.item_type_id = it.id
+        left join serial_seen ss on ss.location_id = l.id and ss.item_type_id = it.id
         left join bulk b on b.location_id = l.id and b.item_type_id = it.id
-        where l.active and it.active and it.reorder_level > 0
+        -- What the location holds (or has held), with or without a reorder level; only items with one count towards the health share.
+        where l.active and it.active and (ss.item_type_id is not null or b.item_type_id is not null)
+          ${only((id) => sql`and l.id = ${id}::uuid`)}
         order by l.name, it.name
       `),
       conn.execute<{ total: number; received: number }>(sql`
@@ -180,20 +235,25 @@ export async function getDashboardInsights(
                (count(*) filter (where status in ('RECEIVED', 'RECEIVED_WITH_DISCREPANCY', 'DISCREPANCY_RESOLVED')))::int as received
         from consumables.transfers
         where dispatched_at >= ${from}::timestamptz and dispatched_at < ${until}::timestamptz
+          ${only((id) => sql`and (from_location_id = ${id}::uuid or to_location_id = ${id}::uuid)`)}
       `),
       conn.execute<{ resolved: number; open: number }>(sql`
         select
-          (select count(*)::int from consumables.transfer_items
-            where resolution is not null and resolved_at >= ${from}::timestamptz and resolved_at < ${until}::timestamptz) as resolved,
-          (select count(*)::int from consumables.v_open_discrepancies) as open
+          (select count(*)::int from consumables.transfer_items ti
+            join consumables.transfers t on t.id = ti.transfer_id
+            where ti.resolution is not null and ti.resolved_at >= ${from}::timestamptz and ti.resolved_at < ${until}::timestamptz
+              ${only((id) => sql`and (t.from_location_id = ${id}::uuid or t.to_location_id = ${id}::uuid)`)}) as resolved,
+          (select count(*)::int from consumables.v_open_discrepancies
+            ${only((id) => sql`where from_location_id = ${id}::uuid or to_location_id = ${id}::uuid`)}) as open
       `),
       conn.execute<{ total: number; cleared: number }>(sql`
         select count(*)::int as total,
                (count(*) filter (where cleared_at is not null))::int as cleared
         from consumables.v_unverified_issues
+        ${only((id) => sql`where location_id = ${id}::uuid`)}
       `),
       conn.execute<{ id: string; name: string }>(sql`
-        select id, name from consumables.locations where active order by name
+        select id, name from consumables.locations where active ${only((id) => sql`and id = ${id}::uuid`)} order by name
       `),
     ]);
 
@@ -205,8 +265,8 @@ export async function getDashboardInsights(
   const bulkRaw = needsBulk
     ? await conn.execute<{ location_id: string; location_name: string; item_type_id: string; item_name: string; shelf: number; used: number; f: number }>(sql`
         select l.id as location_id, l.name as location_name, it.id as item_type_id, it.name as item_name, pf.f::int as f,
-               (greatest(g.on_hand, 0) * pf.f + g.loose)::int as shelf,
-               ((g.outstanding + g.used_out) * pf.f + g.issued_pieces + g.used_pieces)::int as used
+               (greatest(g.on_hand, 0) * pf.f + g.loose)::double precision as shelf,
+               ((g.outstanding + g.used_out) * pf.f + g.issued_pieces + g.used_pieces)::double precision as used
         from (
           -- One pass over the ledger for every figure. These are the same sums the stock views use
           -- (v_quantity_balance, v_loose_pieces, v_quantity_issued_outstanding), without joining three views that
@@ -217,7 +277,7 @@ export async function getDashboardInsights(
                    when e.type in ('DISPATCHED', 'ISSUED', 'USED', 'OPENED', 'CONVERTED_OUT', 'CONVERTED_IN_VOIDED') then -e.quantity
                    when e.type = 'WASTED' and coalesce(e.payload ->> 'source', '') <> 'RETURN' then -e.quantity
                    else 0
-                 end), 0)::int as on_hand,
+                 end), 0)::double precision as on_hand,
                  coalesce(sum(case when e.pieces > 0 then
                    case
                      when e.type in ('OPENED', 'RECEIVED', 'FOUND', 'CONVERTED_IN', 'CONVERTED_OUT_VOIDED') then e.pieces
@@ -232,9 +292,9 @@ export async function getDashboardInsights(
                    when e.type = 'RETURNED_UNUSED' then -e.quantity
                    when e.type = 'WASTED' and e.payload ->> 'source' = 'RETURN' then -e.quantity
                    else 0
-                 end), 0)::int as outstanding,
+                 end), 0)::double precision as outstanding,
                  coalesce(sum(e.pieces) filter (where e.type = 'ISSUED' and e.quantity = 0 and e.pieces > 0), 0)::int as issued_pieces,
-                 coalesce(sum(e.quantity) filter (where e.type = 'USED'), 0)::int as used_out,
+                 coalesce(sum(e.quantity) filter (where e.type = 'USED'), 0)::double precision as used_out,
                  coalesce(sum(e.pieces) filter (where e.type = 'USED' and e.quantity = 0 and e.pieces > 0), 0)::int as used_pieces
           from consumables.events e
           where e.unit_id is null and e.batch_id is not null
@@ -279,7 +339,7 @@ export async function getDashboardInsights(
   };
   // Every bottle currently issued, whatever the widgets show: the base of the outstanding share.
   const allBottlesIssued = stateCount(null, "ISSUED");
-  const bulkList = Array.from(bulkRaw);
+  const bulkList = Array.from(bulkRaw).filter((r) => !loc || r.location_id === loc);
   // A bulk quantity is held in pieces. A widget set to packs divides a pack item's pieces by its pack size (the
   // factor `f`, 1 for anything that is not a pack item, which therefore stays as it is).
   const convert = (n: number, f: number, widget: WidgetKey) => ((args.units?.[widget] ?? "packs") === "packs" && f > 1 ? n / f : n);
@@ -376,9 +436,17 @@ export async function getDashboardInsights(
     packSizeConfirmed: r.pack_size_confirmed,
     level: stockLevelPercent(r.on_hand, r.reorder_level) ?? 0,
   });
+  // Items with a reorder level are measured (and come first, lowest level first); the rest are listed after them.
   const summarize = (list: StockHealthItem[], inStore: number): StockHealthSummary => {
-    const belowReorder = list.filter((i) => i.onHand < i.reorderLevel).length;
-    return { items: list, belowReorder, healthyPercent: percentOf(list.length - belowReorder, list.length), inStore };
+    const measured = list.filter((i) => i.reorderLevel > 0);
+    const belowReorder = measured.filter((i) => i.onHand < i.reorderLevel).length;
+    const sorted = [...list].sort(
+      (a, b) =>
+        Number(b.reorderLevel > 0) - Number(a.reorderLevel > 0) ||
+        (a.reorderLevel > 0 ? a.level - b.level : 0) ||
+        a.itemName.localeCompare(b.itemName),
+    );
+    return { items: sorted, belowReorder, healthyPercent: percentOf(measured.length - belowReorder, measured.length), inStore };
   };
 
   const rowsByLocation = new Map<string, { name: string; rows: HealthRow[] }>();
@@ -429,6 +497,7 @@ export async function getDashboardInsights(
 
   return {
     range: dayList.length,
+    flowKind,
     flow: fillDays(
       dayList,
       Array.from(flowRows).map((r) => ({ day: r.day, issued: r.issued, returned: r.returned })),
@@ -441,6 +510,8 @@ export async function getDashboardInsights(
     locationNames: shownPlaces.map((l) => l.name).sort((a, b) => a.localeCompare(b)),
     locationIds: shownPlaces.map((l) => l.id),
     health: { ...pooledHealth, byLocation: healthByLocation },
+    // Taken before the widget's own item and place filters, so un-ticking an item never removes it from the settings.
+    heldItemIds: Array.from(new Set(Array.from(healthRows, (r) => r.item_type_id))),
     transferReceivedPercent: percentOf(transfer?.received ?? 0, transfer?.total ?? 0),
     discrepancyResolvedPercent: percentOf(discrepancy?.resolved ?? 0, (discrepancy?.resolved ?? 0) + (discrepancy?.open ?? 0)),
     outstandingOfIssuedPercent: percentOf(args.outstanding, allBottlesIssued),

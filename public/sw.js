@@ -5,7 +5,7 @@
 //    cache-first: the first two are versioned by name and the decoder by a ?v= query, so a cached copy is
 //    never stale. This is what lets a page that is already open, or reopened, run its code (and the phone
 //    camera scanner) with no network.
-//  - The receive pages (/distribution/receive/*), network-first, so a receipt that is open can be reloaded
+//  - The receive pages (/store/receive/*), network-first, so a receipt that is open can be reloaded
 //    offline and scanning carries on. They are the only signed-in pages kept.
 //  - A plain offline page for everything else that cannot be reached.
 // What it never keeps: API calls, data requests, or any other signed-in page. The kept receive pages are
@@ -18,7 +18,7 @@ const VERSION = "v1";
 const STATIC_CACHE = `ct-static-${VERSION}`;
 const PAGES_CACHE = `ct-pages-${VERSION}`;
 const PRECACHE = ["/offline.html", "/icon.svg"];
-const KEPT_PAGE_PREFIX = "/distribution/receive/";
+const KEPT_PAGE_PREFIX = "/store/receive/";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

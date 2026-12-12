@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { requirePermission } from "@/server/auth/session";
 import { getLocationReport } from "@/server/services/report.service";
+import { BackButton } from "@/components/ui/BackButton";
 import { tableClass, tdClass, thClass } from "@/components/ui/styles";
 
 export const metadata = { title: "Location" };
@@ -15,10 +16,8 @@ export default async function LocationReportPage({ params }: { params: Promise<{
   if (!report) {
     return (
       <div className="flex max-w-xl flex-col gap-3">
+        <BackButton href="/reports/bottle" label="Back to bottle history" />
         <h1 className="text-[22px] font-bold tracking-tight">Location not found</h1>
-        <Link href="/reports/bottle" className="text-sm underline">
-          Back to bottle history
-        </Link>
       </div>
     );
   }

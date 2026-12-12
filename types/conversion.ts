@@ -1,20 +1,43 @@
 import { z } from "zod";
-import { CONVERSION_AMOUNT_MAX, CONVERSION_SHELF_LIFE_MAX_DAYS } from "../server/domain/types";
+import { CONVERSION_AMOUNT_MAX } from "../server/domain/types";
 
 // Validation for lab conversions. Shared by the server actions and conversion.service.ts.
 
+const emptyToUndefined = (v: unknown) => (v === "" || v === null || v === undefined ? undefined : v);
+
+const amount = (what: string) =>
+  z.coerce
+    .number({ message: `${what}: enter a number` })
+    .positive(`${what}: enter an amount above 0`)
+    .max(CONVERSION_AMOUNT_MAX, `${what}: that quantity is too large`);
+
+const unitText = z.string().trim().min(1, "Choose the unit").max(20, "Use at most 20 characters");
+
+/** One item taken off the shelf: which item, how much, and in which unit the amount is typed. The amount may be a decimal (0.5 litre). */
+const inputLineSchema = z.object({
+  itemTypeId: z.uuid({ message: "Choose the item to take" }),
+  quantity: amount("Amount to take"),
+  unit: unitText,
+});
+
+/** One item made: the name of an existing item, or a new name (which adds the item), how much, and in which unit. */
+const outputLineSchema = z.object({
+  name: z.string().trim().min(1, "Choose or type the item that is made").max(120, "Keep the name under 120 characters"),
+  quantity: amount("Amount made"),
+  unit: unitText,
+});
+
 /**
- * One conversion: a recipe and how much of its input to take, counted in the recipe's measure (mL for formalin).
- * What it makes, its expiry and its code are worked out by the server, never typed. `code` is the code the screen
- * showed in the preview, sent back so the label the scientist saw is the one that is recorded.
+ * One conversion, typed by the lab: one or more items it holds with how much of each to take, then one or more items that
+ * are made (the name of an existing item, or a new name, which adds the item) with how much of each. Every line has its
+ * own unit, and the amounts may be decimals. `expiresOn` is optional: left out, what is made takes the earliest
+ * expiry of the stock it was made from. `code` is the code the screen showed in the preview, sent back so the label the
+ * scientist saw is the one that is recorded.
  */
 export const conversionInputSchema = z.object({
-  recipeId: z.uuid(),
-  inputQuantity: z.coerce
-    .number()
-    .int("Enter a whole number")
-    .min(1, "Enter a whole number, at least 1")
-    .max(CONVERSION_AMOUNT_MAX, "That quantity is too large"),
+  inputs: z.array(inputLineSchema).min(1, "Add at least one item to take").max(10, "Take at most 10 items in one conversion"),
+  outputs: z.array(outputLineSchema).min(1, "Add at least one item to make").max(10, "Make at most 10 items in one conversion"),
+  expiresOn: z.preprocess(emptyToUndefined, z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick the expiry date").optional()),
   code: z.string().trim().max(40).optional(),
   note: z.string().trim().max(200, "Keep the note under 200 characters").optional(),
   locationId: z.uuid().optional(),
@@ -28,49 +51,3 @@ export const voidConversionSchema = z.object({
   locationId: z.uuid().optional(),
 });
 export type VoidConversionInput = z.input<typeof voidConversionSchema>;
-
-// --- recipes (Admin > Conversions) -------------------------------------------
-
-const emptyToUndefined = (v: unknown) => (v === "" || v === null || v === undefined ? undefined : v);
-
-/**
- * A recipe: what is taken, what is made, and the fixed ratio between them. input_amount : output_amount is counted in the
- * measure each item has at the bench, so 1 : 10 means every 1 mL of the input makes 10 mL of the output. The measure
- * label is the word shown beside the amounts ("mL") and never changes a quantity. A blank shelf life means the
- * output does not expire.
- */
-export const recipeInputSchema = z.object({
-  code: z
-    .string()
-    .trim()
-    .toUpperCase()
-    .regex(/^[A-Z0-9][A-Z0-9_-]{1,29}$/, "Use 2 to 30 letters, digits, hyphens or underscores"),
-  name: z.string().trim().min(1, "Required").max(120),
-  inputItemTypeId: z.uuid({ message: "Choose the item that is taken" }),
-  outputItemTypeId: z.uuid({ message: "Choose the item that is made" }),
-  inputAmount: z.coerce
-    .number()
-    .int("Enter a whole number")
-    .min(1, "The input amount must be at least 1")
-    .max(CONVERSION_AMOUNT_MAX, "That amount is too large"),
-  outputAmount: z.coerce
-    .number()
-    .int("Enter a whole number")
-    .min(1, "The output amount must be at least 1")
-    .max(CONVERSION_AMOUNT_MAX, "That amount is too large"),
-  measureLabel: z.string().trim().min(1, "Enter the unit, for example mL").max(20, "Use at most 20 characters"),
-  shelfLifeDays: z.preprocess(
-    emptyToUndefined,
-    z.coerce
-      .number()
-      .int("Enter a whole number of days")
-      .min(1, "The shelf life must be at least 1 day")
-      .max(CONVERSION_SHELF_LIFE_MAX_DAYS, `Use at most ${CONVERSION_SHELF_LIFE_MAX_DAYS} days`)
-      .optional(),
-  ),
-});
-export type RecipeInput = z.input<typeof recipeInputSchema>;
-
-/** The code is fixed once created, as for locations and item types. */
-export const recipeUpdateSchema = recipeInputSchema.omit({ code: true }).extend({ id: z.uuid() });
-export type RecipeUpdate = z.input<typeof recipeUpdateSchema>;

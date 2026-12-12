@@ -160,19 +160,19 @@ export async function renderTsplPreviewHtml(labels: Label[], title: string): Pro
   });
   apply();
 
-  // Open PDF: the same labels as a PDF in a new tab. Staff check it there and print with the system print window
-  // (nothing is installed on the PC besides the printer's driver).
+  // Print: the same labels as a PDF, printed straight from this page through the system print window (nothing is
+  // installed on the PC besides the printer's driver). No extra PDF tab to open first.
   var btn = document.getElementById("print");
 
   // A phone or tablet whose browser can talk to a USB printer prints straight to it (TSPL over WebUSB), since it has no
-  // printer driver. Everything else opens the PDF. So only one of the two ever happens.
+  // printer driver. Everything else prints the PDF through the system print window. So only one of the two ever happens.
   var usbMode = (function () {
     var ua = navigator.userAgent || "";
     var mobile = (navigator.userAgentData && navigator.userAgentData.mobile) || /Android|iPhone|iPad|iPod/i.test(ua) ||
       (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
     return !!(mobile && navigator.usb);
   })();
-  var verb = usbMode ? "Print" : "Open PDF";
+  var verb = "Print";
   var msg = document.getElementById("msg");
   var msgTimer = null;
   function say(text, bad) {
@@ -215,6 +215,33 @@ export async function renderTsplPreviewHtml(labels: Label[], title: string): Pro
         say((err && err.message) || "Could not connect the printer.", true);
       });
     };
+  }
+  // Fetch the PDF and print it from a hidden frame, so the print window opens right here on the labels' real size.
+  // If the browser will not print from the frame, fall back to opening the PDF in a new tab.
+  async function pdfPrint(url) {
+    var res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+    if (!res.ok) {
+      var body = null;
+      try { body = await res.json(); } catch (e) {}
+      throw new Error((body && body.error) || "Could not get the labels (" + res.status + ").");
+    }
+    var blobUrl = URL.createObjectURL(await res.blob());
+    var frame = document.createElement("iframe");
+    frame.style.cssText = "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none";
+    frame.src = blobUrl;
+    try {
+      await new Promise(function (resolve, reject) {
+        frame.onload = resolve;
+        frame.onerror = reject;
+        document.body.appendChild(frame);
+      });
+      frame.contentWindow.focus();
+      frame.contentWindow.print();
+      setTimeout(function () { frame.remove(); URL.revokeObjectURL(blobUrl); }, 60000);
+    } catch (e) {
+      frame.remove();
+      window.open(blobUrl, "_blank");
+    }
   }
   async function usbPrint(url) {
     var known = await navigator.usb.getDevices();
@@ -345,12 +372,11 @@ export async function renderTsplPreviewHtml(labels: Label[], title: string): Pro
     url.searchParams.set("format", usbMode ? "tspl" : "pdf");
     if (custom) url.searchParams.set("pick", compress(nums));
     else url.searchParams.delete("pick");
-    if (!usbMode) { window.open(url.toString(), "_blank"); return; }
     var was = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "Printing...";
-    usbPrint(url.toString()).then(function () {
-      say("Sent " + (custom ? nums.length : total) + " label" + ((custom ? nums.length : total) === 1 ? "" : "s") + " to the printer.");
+    btn.textContent = usbMode ? "Printing..." : "Preparing...";
+    (usbMode ? usbPrint(url.toString()) : pdfPrint(url.toString())).then(function () {
+      if (usbMode) say("Sent " + (custom ? nums.length : total) + " label" + ((custom ? nums.length : total) === 1 ? "" : "s") + " to the printer.");
     }).catch(function (err) {
       var name = err && err.name;
       say(name === "NotFoundError" ? "No printer was chosen." :

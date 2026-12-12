@@ -13,12 +13,13 @@ import {
 } from "@/components/ui/styles";
 import { LabelButtons } from "../../LabelButtons";
 import { BackLink, BottleGrid, Detail, PrintedTag, RowActions, ShowingNote } from "../../ContainmentBits";
+import { ExportDetails } from "@/components/ui/ExportDetails";
 
 export const metadata = { title: "Carton" };
 
 /** One carton: what it held, the packs in it (each opens its own page), and a print button for each level. */
 export default async function CartonPage({ params }: { params: Promise<{ code: string }> }) {
-  await requirePermission("stock_in");
+  await requirePermission("view_stock_in");
   const { code } = await params;
   const carton = await getCartonView(code);
   if (!carton) notFound();
@@ -29,8 +30,23 @@ export default async function CartonPage({ params }: { params: Promise<{ code: s
   const hasLoose = carton.totalLooseBottles > 0;
   const packsPrinted = carton.packs.filter((p) => p.labelPrintedAt).length;
 
+  // What the Export button prints above the table: the carton code is the title row, the rest is the details card.
+  const exportDetails = [
+    { label: "Item", value: carton.itemName },
+    { label: "Batch", value: carton.batchCode },
+    ...(carton.deliveryCode ? [{ label: "Delivery", value: carton.deliveryCode }] : []),
+    { label: "Received into", value: carton.locationName },
+    ...(carton.lotNo ? [{ label: "Lot", value: carton.lotNo }] : []),
+    ...(carton.expiryDate ? [{ label: "Expiry", value: String(carton.expiryDate) }] : []),
+    {
+      label: "Held when received",
+      value: `${carton.packsCount.toLocaleString("en-GB")} ${carton.packsCount === 1 ? packNoun : packNounPlural}, ${carton.piecesCount.toLocaleString("en-GB")} ${carton.piecesCount === 1 ? "piece" : "pieces"}`,
+    },
+  ];
+
   return (
     <div className="flex flex-col gap-5">
+      <ExportDetails title="Carton" heading={carton.code} details={exportDetails} />
       <div>
         <BackLink href={`/store/stock-in/${carton.batchCode}`} />
         <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
@@ -38,6 +54,7 @@ export default async function CartonPage({ params }: { params: Promise<{ code: s
             Carton <span className="font-mono">{carton.code}</span>
           </h1>
           <LabelButtons carton={carton.code} only="carton" label="Print carton label" single />
+          <div data-export-slot className="contents" />
         </div>
         <p className={pageSubtitleClass}>
           {carton.itemName}. Held {carton.packsCount.toLocaleString("en-GB")}{" "}
@@ -82,10 +99,6 @@ export default async function CartonPage({ params }: { params: Promise<{ code: s
                   <span className="ml-3 text-sm font-normal text-muted">All labels printed</span>
                 )}
               </h2>
-              <p className="mt-1 text-sm text-zinc-500">
-                Open {packNoun === "roll" ? "a roll" : "a pack"} to see what is in it and print its labels. Print one
-                label from its row, or all {packNoun} labels of this carton together.
-              </p>
             </div>
             <LabelButtons carton={carton.code} only="packs" label={`Print ${packNoun} labels`} />
           </div>
@@ -133,7 +146,6 @@ export default async function CartonPage({ params }: { params: Promise<{ code: s
                 {hasPacks ? "Bottles in this carton outside a pack" : "Bottles in this carton"}{" "}
                 <span className="font-normal text-muted">({carton.totalLooseBottles.toLocaleString("en-GB")})</span>
               </h2>
-              <p className="mt-1 text-sm text-zinc-500">These bottles sit straight in the carton, with no pack around them.</p>
             </div>
             <LabelButtons carton={carton.code} only="bottles" label="Print bottle labels" />
           </div>
@@ -145,9 +157,6 @@ export default async function CartonPage({ params }: { params: Promise<{ code: s
       {!hasPacks && !hasLoose ? (
         <section className={panelClass}>
           <h2 className="mb-1 text-[17px] font-semibold">Nothing labelled inside</h2>
-          <p className="text-sm text-zinc-500">
-            This carton has no pack or bottle labels under it. The carton label above is the only one.
-          </p>
         </section>
       ) : null}
     </div>

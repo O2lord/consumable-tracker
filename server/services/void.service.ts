@@ -5,6 +5,7 @@ import { appendEvents, type DbOrTx } from "../audit/events";
 import { db } from "../db/client";
 import { lockBatchByCode, lockUnitBySerial } from "../db/queries/locking";
 import { quantityOnHand } from "../db/queries/quantity";
+import { acceptsDecimals, roundQuantity } from "../../lib/units";
 import { requireVoidReason } from "../db/queries/reasons";
 import { links, units } from "../db/schema";
 import { InvalidSerialError, NotFoundError, ValidationError } from "../domain/errors";
@@ -112,7 +113,8 @@ export async function voidQuantity(
 
     const onHand = await quantityOnHand(tx, batch.id, workLocationId);
     // Expired stock is exactly what gets voided, so only the amount is checked here.
-    assertCanIssueQuantity({ quantity: input.quantity, available: onHand, expiryDate: null, today: "" });
+    const quantity = roundQuantity(input.quantity);
+    assertCanIssueQuantity({ quantity, available: roundQuantity(onHand), expiryDate: null, today: "", allowDecimals: acceptsDecimals(batch.unitOfMeasure) });
     const reasonCode = await requireVoidReason(tx, input.reasonCode);
 
     await appendEvents(tx, [
@@ -120,7 +122,7 @@ export async function voidQuantity(
         id: randomUUID(),
         unitId: null,
         batchId: batch.id,
-        quantity: input.quantity,
+        quantity,
         type: "WASTED",
         locationId: workLocationId,
         userId: actor.userId,
@@ -131,6 +133,6 @@ export async function voidQuantity(
       },
     ]);
 
-    return { batchCode: batch.code, itemName: batch.itemName, quantity: input.quantity, reasonCode };
+    return { batchCode: batch.code, itemName: batch.itemName, quantity, reasonCode };
   });
 }

@@ -1,6 +1,6 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { appendEvents, type DbOrTx, type NewEvent, type Tx } from "../audit/events";
 import { db } from "../db/client";
 import {
@@ -48,6 +48,7 @@ import {
 import { partLetter } from "../../lib/part-letter";
 import { pageInfo, type Paged } from "../../lib/pagination";
 import { holdingAfterDrafts, planPieceDispatch } from "../../lib/pack-size";
+import { acceptsDecimals, roundQuantity } from "../../lib/units";
 import { assertTransferWithinRequest, syncRequestFromTransfers } from "./request-sync.service";
 import { closePackLinks } from "./pack.service";
 import {
@@ -294,6 +295,175 @@ export async function addUnitToTransfer(
   });
 }
 
+export interface BulkUnitInput {
+  serial: string;
+  expectedBatchCode?: string | null;
+  expectedPackCode?: string | null;
+}
+
+export type BulkUnitOutcome =
+  | { serial: string; status: "added" | "duplicate"; itemName: string; batchCode: string }
+  | { serial: string; status: "error"; message: string };
+
+export interface BulkAddResult {
+  /** One per input, in the same order. */
+  outcomes: BulkUnitOutcome[];
+  /** Bottles of each batch the call touched that are on the draft afterwards, by batch code. */
+  batchCounts: Record<string, number>;
+  counts: DraftCounts;
+}
+
+/**
+ * Scans many bottles onto a draft in ONE transaction: the transfer is locked once, the bottles are read in a few
+ * queries, each is checked in memory with the same rules as `addUnitToTransfer`, and the good ones are inserted
+ * together. A bottle that fails its check gets its own error and does not stop the others. Scanning a bottle that is
+ * already on this draft (or twice in the same call) is a harmless "duplicate", so sending a batch again is safe.
+ */
+export async function addUnitsToTransfer(
+  transferId: string,
+  inputs: readonly BulkUnitInput[],
+  conn: DbOrTx = db(),
+): Promise<BulkAddResult> {
+  return conn.transaction(async (tx) => {
+    const transfer = await lockTransfer(tx, transferId);
+    assertStatus(transfer.status, ["DRAFT"], "add items");
+
+    // Each input is either settled up front (bad label, repeat) or waits for the bottle lookup.
+    const outcomes: (BulkUnitOutcome | null)[] = inputs.map(() => null);
+    const serials: (string | null)[] = inputs.map((input, i) => {
+      const serial = parseSerial(input.serial);
+      if (!serial) {
+        outcomes[i] = { serial: input.serial, status: "error", message: new InvalidSerialError(input.serial).message };
+      }
+      return serial;
+    });
+    const wanted = [...new Set(serials.filter((s): s is string => s !== null))];
+    if (wanted.length === 0) return { outcomes: outcomes as BulkUnitOutcome[], batchCounts: {}, counts: await draftCounts(tx, transfer.id) };
+
+    // Lock the unit rows on their own: Postgres rejects FOR UPDATE OF with a schema-qualified name.
+    await tx.select({ id: units.id }).from(units).where(inArray(units.serial, wanted)).for("update");
+    const unitRows = await tx
+      .select({
+        id: units.id,
+        serial: units.serial,
+        state: units.state,
+        locationId: units.currentLocationId,
+        transferId: units.currentTransferId,
+        itemName: itemTypes.name,
+        expiryDate: batches.expiryDate,
+        batchCode: batches.code,
+        packCode: packs.code,
+      })
+      .from(units)
+      .innerJoin(batches, eq(batches.id, units.batchId))
+      .innerJoin(itemTypes, eq(itemTypes.id, units.itemTypeId))
+      .leftJoin(packs, eq(packs.id, units.packId))
+      .where(inArray(units.serial, wanted));
+    const bySerial = new Map(unitRows.map((u) => [u.serial, u]));
+
+    // Bottles that are already on an open transfer (this one: a harmless repeat; another: refused).
+    const openRows = unitRows.length
+      ? await tx
+          .select({ unitId: transferItems.unitId, transferId: transferItems.transferId })
+          .from(transferItems)
+          .where(and(inArray(transferItems.unitId, unitRows.map((u) => u.id)), eq(transferItems.open, true)))
+      : [];
+    const openByUnit = new Map(openRows.map((r) => [r.unitId, r.transferId]));
+    const otherIds = [...new Set(openRows.map((r) => r.transferId).filter((id) => id !== transfer.id))];
+    const otherCodes = new Map<string, string>();
+    if (otherIds.length > 0) {
+      const rows = await tx.select({ id: transfers.id, code: transfers.code }).from(transfers).where(inArray(transfers.id, otherIds));
+      for (const r of rows) otherCodes.set(r.id, r.code);
+    }
+
+    const toInsert: { index: number; unitId: string }[] = [];
+    const seen = new Map<string, number>(); // serial -> index of the first input that carried it
+    const day = today();
+    inputs.forEach((input, i) => {
+      const serial = serials[i];
+      if (!serial || outcomes[i]) return;
+      const unit = bySerial.get(serial);
+      if (!unit) {
+        outcomes[i] = { serial, status: "error", message: `${serial} is not in the system` };
+        return;
+      }
+      if (seen.has(serial)) {
+        outcomes[i] = { serial, status: "duplicate", itemName: unit.itemName, batchCode: unit.batchCode };
+        return;
+      }
+      seen.set(serial, i);
+
+      const expectedBatch = input.expectedBatchCode ? normalizeCode(input.expectedBatchCode) : null;
+      const expectedPack = input.expectedPackCode ? normalizeCode(input.expectedPackCode) : null;
+      if (expectedBatch && unit.batchCode !== expectedBatch) {
+        outcomes[i] = {
+          serial,
+          status: "error",
+          message: `${serial} is from batch ${unit.batchCode}, not the box you scanned (${expectedBatch}). Put it back, or scan its own box code first`,
+        };
+        return;
+      }
+      if (expectedPack && unit.packCode !== expectedPack) {
+        outcomes[i] = {
+          serial,
+          status: "error",
+          message: `${serial} is not from pack ${expectedPack}${unit.packCode ? ` (it is from pack ${unit.packCode})` : ""}. Put it back, or scan its own pack label first`,
+        };
+        return;
+      }
+
+      const openOn = openByUnit.get(unit.id);
+      if (openOn) {
+        outcomes[i] =
+          openOn === transfer.id
+            ? { serial, status: "duplicate", itemName: unit.itemName, batchCode: unit.batchCode }
+            : { serial, status: "error", message: `${serial} is already on open transfer ${otherCodes.get(openOn) ?? "(unknown)"}` };
+        return;
+      }
+
+      try {
+        assertCanDispatchUnit(
+          { serial, state: unit.state, locationId: unit.locationId, transferId: unit.transferId, expiryDate: unit.expiryDate },
+          transfer.fromLocationId,
+          day,
+        );
+      } catch (err) {
+        if (!(err instanceof DomainError)) throw err;
+        outcomes[i] = { serial, status: "error", message: err.message };
+        return;
+      }
+      toInsert.push({ index: i, unitId: unit.id });
+    });
+
+    for (const part of chunks(toInsert)) {
+      await tx
+        .insert(transferItems)
+        .values(part.map((p) => ({ transferId: transfer.id, unitId: p.unitId, quantityDispatched: 1 })));
+    }
+    for (const p of toInsert) {
+      const serial = serials[p.index]!;
+      const unit = bySerial.get(serial)!;
+      outcomes[p.index] = { serial, status: "added", itemName: unit.itemName, batchCode: unit.batchCode };
+    }
+
+    // One count query for every batch the call touched, one for the whole draft.
+    const touched = [...new Set(unitRows.map((u) => u.batchCode))];
+    const batchCounts: Record<string, number> = {};
+    if (touched.length > 0) {
+      const rows = await tx
+        .select({ code: batches.code, n: sql<number>`count(*)::int` })
+        .from(transferItems)
+        .innerJoin(units, eq(units.id, transferItems.unitId))
+        .innerJoin(batches, eq(batches.id, units.batchId))
+        .where(and(eq(transferItems.transferId, transfer.id), inArray(batches.code, touched)))
+        .groupBy(batches.code);
+      for (const code of touched) batchCounts[code] = 0;
+      for (const r of rows) batchCounts[r.code] = r.n;
+    }
+    return { outcomes: outcomes as BulkUnitOutcome[], batchCounts, counts: await draftCounts(tx, transfer.id) };
+  });
+}
+
 export interface SetQuantityResult {
   itemId: string;
   batchCode: string;
@@ -334,6 +504,8 @@ export async function setBatchQuantity(
   options: { inPieces?: boolean; packCode?: string | null } = {},
 ): Promise<SetQuantityResult> {
   const inPieces = options.inPieces === true;
+  // Part litres and the like: round away float noise before any check or write, so 0.1 + 0.2 is stored as 0.3.
+  quantity = roundQuantity(quantity);
   // A pack is only named for pieces. Whole packs are counted by the ledger and do not say which pack they were.
   const scannedPackCode = inPieces && options.packCode ? parsePackCode(options.packCode) : null;
   if (inPieces && options.packCode && !scannedPackCode) throw new ValidationError("That is not a valid pack code");
@@ -353,6 +525,7 @@ export async function setBatchQuantity(
         itemName: itemTypes.name,
         trackingMode: itemTypes.trackingMode,
         packSize: itemTypes.packSize,
+        unitOfMeasure: itemTypes.unitOfMeasure,
       })
       .from(batches)
       .innerJoin(itemTypes, eq(itemTypes.id, batches.itemTypeId))
@@ -378,6 +551,7 @@ export async function setBatchQuantity(
         available: holding.free.sealed,
         expiryDate: batch.expiryDate,
         today: today(),
+        allowDecimals: acceptsDecimals(batch.unitOfMeasure),
       });
     }
 
@@ -1182,7 +1356,7 @@ async function findEarlierBatch(
     from consumables.v_quantity_balance bal
     join consumables.batches b on b.id = bal.batch_id
     left join (
-      select ti.batch_id, sum(case when ti.in_pieces then 0 else ti.quantity_dispatched end)::int as reserved
+      select ti.batch_id, sum(case when ti.in_pieces then 0 else ti.quantity_dispatched end)::double precision as reserved
       from consumables.transfer_items ti
       join consumables.transfers t on t.id = ti.transfer_id
       where t.status = 'DRAFT'
@@ -1384,6 +1558,24 @@ export async function lookupBatchForDispatch(
   };
 }
 
+/** Takes one scanned bottle off a draft by its serial (the undo of a bottle whose line id the screen never saw). */
+export async function removeTransferItemBySerial(transferId: string, serialInput: string, conn: DbOrTx = db()): Promise<DraftCounts> {
+  const serial = parseSerial(serialInput);
+  if (!serial) throw new InvalidSerialError(serialInput);
+  return conn.transaction(async (tx) => {
+    const transfer = await lockTransfer(tx, transferId);
+    assertStatus(transfer.status, ["DRAFT"], "remove items");
+    const [unit] = await tx.select({ id: units.id }).from(units).where(eq(units.serial, serial));
+    if (!unit) throw new NotFoundError("Bottle");
+    const removed = await tx
+      .delete(transferItems)
+      .where(and(eq(transferItems.unitId, unit.id), eq(transferItems.transferId, transfer.id)))
+      .returning({ id: transferItems.id });
+    if (removed.length === 0) throw new NotFoundError("Bottle on this transfer");
+    return draftCounts(tx, transfer.id);
+  });
+}
+
 /** Takes one line off a draft (also the "undo last scan" of the dispatch screen). */
 export async function removeTransferItem(transferId: string, itemId: string, conn: DbOrTx = db()): Promise<DraftCounts> {
   return conn.transaction(async (tx) => {
@@ -1569,6 +1761,8 @@ export async function confirmTransfer(
           available: holding.free.sealed,
           expiryDate: batch.expiryDate,
           today: day,
+          // The draft already refused a part-number for an item not counted in a measured unit; this is the balance re-check.
+          allowDecimals: true,
         });
       }
     }
@@ -1821,11 +2015,18 @@ export interface TransferListRow {
   status: TransferStatus;
   fromName: string;
   toName: string;
+  fromLocationId: string;
+  toLocationId: string;
   createdAt: Date;
   dispatchedAt: Date | null;
-  /** When the receipt was closed; null while the transfer is still waiting or being received. */
   receivedAt: Date | null;
+  /** The stock request this transfer was made for, when there is one. */
+  requestCode: string | null;
   serialCount: number;
+  /** Cartons sent whole on this transfer (every bottle of the carton is on it). Their bottles are also in `serialCount`. */
+  cartonCount: number;
+  /** The bottles inside those whole cartons. */
+  cartonBottles: number;
   /** Whole units of bulk items (packs for a pack item), without lines counted in loose pieces. */
   quantityTotal: number;
   /** Loose pieces on the transfer. */
@@ -1833,12 +2034,29 @@ export interface TransferListRow {
 }
 
 export async function listTransfers(
-  options: { statuses?: readonly TransferStatus[]; toLocationId?: string; limit?: number; offset?: number } = {},
+  options: {
+    statuses?: readonly TransferStatus[];
+    toLocationId?: string;
+    fromLocationId?: string;
+    /** Transfers sent from this location or to it. */
+    involvingLocationId?: string;
+    /** Created on or after this moment, and before the other. */
+    createdFrom?: Date;
+    createdBefore?: Date;
+    limit?: number;
+    offset?: number;
+  } = {},
   conn: DbOrTx = db(),
 ): Promise<TransferListRow[]> {
   const conditions = [];
   if (options.statuses?.length) conditions.push(inArray(transfers.status, [...options.statuses]));
   if (options.toLocationId) conditions.push(eq(transfers.toLocationId, options.toLocationId));
+  if (options.fromLocationId) conditions.push(eq(transfers.fromLocationId, options.fromLocationId));
+  if (options.involvingLocationId) {
+    conditions.push(or(eq(transfers.fromLocationId, options.involvingLocationId), eq(transfers.toLocationId, options.involvingLocationId)));
+  }
+  if (options.createdFrom) conditions.push(gte(transfers.createdAt, options.createdFrom));
+  if (options.createdBefore) conditions.push(lt(transfers.createdAt, options.createdBefore));
 
   const rows = await conn
     .select()
@@ -1850,6 +2068,14 @@ export async function listTransfers(
   if (rows.length === 0) return [];
 
   const names = await locationNames(conn, rows.flatMap((r) => [r.fromLocationId, r.toLocationId]));
+  const requestIds = [...new Set(rows.map((r) => r.requestId).filter((id): id is string => Boolean(id)))];
+  const requestCodes = new Map(
+    requestIds.length === 0
+      ? []
+      : (await conn.select({ id: stockRequests.id, code: stockRequests.code }).from(stockRequests).where(inArray(stockRequests.id, requestIds))).map(
+          (r) => [r.id, r.code] as const,
+        ),
+  );
   const counts = await conn
     .select({
       transferId: transferItems.transferId,
@@ -1862,19 +2088,83 @@ export async function listTransfers(
     .groupBy(transferItems.transferId);
   const countById = new Map(counts.map((c) => [c.transferId, c]));
 
+  // Cartons sent whole: every bottle of the carton is on the transfer. A carton split between transfers is not counted.
+  const onTransferByCarton = await conn
+    .select({
+      transferId: transferItems.transferId,
+      cartonId: units.cartonId,
+      onTransfer: sql<number>`count(*)::int`,
+    })
+    .from(transferItems)
+    .innerJoin(units, eq(units.id, transferItems.unitId))
+    .where(and(inArray(transferItems.transferId, rows.map((r) => r.id)), isNotNull(units.cartonId)))
+    .groupBy(transferItems.transferId, units.cartonId);
+  const cartonIds = [...new Set(onTransferByCarton.map((c) => c.cartonId).filter((id): id is string => id !== null))];
+  const cartonTotals = new Map(
+    cartonIds.length === 0
+      ? []
+      : (
+          await conn
+            .select({ cartonId: units.cartonId, total: sql<number>`count(*)::int` })
+            .from(units)
+            .where(inArray(units.cartonId, cartonIds))
+            .groupBy(units.cartonId)
+        ).map((c) => [c.cartonId, c.total] as const),
+  );
+  const wholeCartonsById = new Map<string, { cartons: number; bottles: number }>();
+  for (const c of onTransferByCarton) {
+    if (c.cartonId !== null && cartonTotals.get(c.cartonId) === c.onTransfer) {
+      const now = wholeCartonsById.get(c.transferId) ?? { cartons: 0, bottles: 0 };
+      wholeCartonsById.set(c.transferId, { cartons: now.cartons + 1, bottles: now.bottles + c.onTransfer });
+    }
+  }
+
   return rows.map((r) => ({
     id: r.id,
     code: r.code,
     status: r.status,
     fromName: names.get(r.fromLocationId) ?? "?",
     toName: names.get(r.toLocationId) ?? "?",
+    fromLocationId: r.fromLocationId,
+    toLocationId: r.toLocationId,
     createdAt: r.createdAt,
     dispatchedAt: r.dispatchedAt,
     receivedAt: r.receiptClosedAt,
+    requestCode: r.requestId ? (requestCodes.get(r.requestId) ?? null) : null,
     serialCount: countById.get(r.id)?.serialCount ?? 0,
+    cartonCount: wholeCartonsById.get(r.id)?.cartons ?? 0,
+    cartonBottles: wholeCartonsById.get(r.id)?.bottles ?? 0,
     quantityTotal: countById.get(r.id)?.quantityTotal ?? 0,
     pieceTotal: countById.get(r.id)?.pieceTotal ?? 0,
   }));
+}
+
+/** How many transfers match, without loading them. Same filters as listTransfers. */
+export async function countTransfers(
+  options: {
+    statuses?: readonly TransferStatus[];
+    toLocationId?: string;
+    fromLocationId?: string;
+    involvingLocationId?: string;
+    createdFrom?: Date;
+    createdBefore?: Date;
+  } = {},
+  conn: DbOrTx = db(),
+): Promise<number> {
+  const conditions = [];
+  if (options.statuses?.length) conditions.push(inArray(transfers.status, [...options.statuses]));
+  if (options.toLocationId) conditions.push(eq(transfers.toLocationId, options.toLocationId));
+  if (options.fromLocationId) conditions.push(eq(transfers.fromLocationId, options.fromLocationId));
+  if (options.involvingLocationId) {
+    conditions.push(or(eq(transfers.fromLocationId, options.involvingLocationId), eq(transfers.toLocationId, options.involvingLocationId)));
+  }
+  if (options.createdFrom) conditions.push(gte(transfers.createdAt, options.createdFrom));
+  if (options.createdBefore) conditions.push(lt(transfers.createdAt, options.createdBefore));
+  const [{ total }] = await conn
+    .select({ total: sql<number>`count(*)::int` })
+    .from(transfers)
+    .where(conditions.length ? and(...conditions) : undefined);
+  return total;
 }
 
 /** One page (20 rows) of transfers, newest first, plus the total that match so the pager and tab counts are right. */
@@ -2159,6 +2449,112 @@ export async function describeTransferContents(transferId: string, conn: DbOrTx 
     packs: r?.packs ?? 0,
     bottles: r?.bottles ?? 0,
     bulkPacks: r?.bulk_packs ?? 0,
+  };
+}
+
+/** One whole carton or pack of bottles on a transfer, with how its bottles are getting on. */
+export interface TransferContainerRow {
+  code: string;
+  itemName: string;
+  /** Bottles of it on this transfer (all of them: only whole cartons and packs are listed). */
+  bottles: number;
+  /** Packs inside (a carton), or 1 for a pack. */
+  packs: number;
+  /** Bottles scanned in at the destination. */
+  received: number;
+  /** Bottles reported missing when the receipt closed. */
+  missing: number;
+  /** The carton a listed pack belongs to (it is not whole on this transfer). */
+  cartonCode: string | null;
+}
+
+export interface TransferContainers {
+  cartons: TransferContainerRow[];
+  /** Whole packs of bottles that are not inside a whole carton on this transfer. */
+  packs: TransferContainerRow[];
+  /** The transfer lines (transfer_items.id) of bottles that are not part of any whole pack or carton here. */
+  looseItemIds: string[];
+}
+
+/**
+ * The transfer's bottles said as the cartons and packs they went in, plus the bottles that went on their own. A carton
+ * or pack is listed only when every bottle in it is on the transfer; everything else is a loose bottle. This is what
+ * the page shows instead of one row per bottle.
+ */
+export async function listTransferContainers(transferId: string, conn: DbOrTx = db()): Promise<TransferContainers> {
+  type Row = {
+    kind: string;
+    code: string;
+    item_name: string;
+    bottles: number;
+    packs: number;
+    received: number;
+    missing: number;
+    carton_code: string | null;
+  };
+  const rows = await conn.execute<Row>(sql`
+    ${wholeContainersCte(transferId)},
+    unit_lines as (
+      select ti.id as line_id, u.pack_id, u.carton_id,
+             (ti.received_at is not null) as received,
+             (ti.quantity_missing > 0) as missing
+      from consumables.transfer_items ti
+      join consumables.units u on u.id = ti.unit_id
+      where ti.transfer_id = ${transferId}::uuid
+    )
+    select 'carton' as kind, c.code as code, it.name as item_name,
+           count(*)::int as bottles,
+           count(distinct ul.pack_id)::int as packs,
+           (count(*) filter (where ul.received))::int as received,
+           (count(*) filter (where ul.missing))::int as missing,
+           null::text as carton_code
+    from unit_lines ul
+    join consumables.cartons c on c.id = ul.carton_id
+    join consumables.item_types it on it.id = c.item_type_id
+    where ul.carton_id in (select id from whole_cartons)
+    group by c.code, it.name
+    union all
+    select 'pack' as kind, p.code as code, it.name as item_name,
+           count(*)::int as bottles,
+           1 as packs,
+           (count(*) filter (where ul.received))::int as received,
+           (count(*) filter (where ul.missing))::int as missing,
+           c.code as carton_code
+    from unit_lines ul
+    join consumables.packs p on p.id = ul.pack_id
+    join consumables.item_types it on it.id = p.item_type_id
+    left join consumables.cartons c on c.id = p.carton_id
+    where ul.pack_id in (select id from whole_packs)
+      and (ul.carton_id is null or ul.carton_id not in (select id from whole_cartons))
+    group by p.code, it.name, c.code
+  `);
+  const loose = await conn.execute<{ line_id: string }>(sql`
+    ${wholeContainersCte(transferId)},
+    unit_lines as (
+      select ti.id as line_id, u.pack_id, u.carton_id
+      from consumables.transfer_items ti
+      join consumables.units u on u.id = ti.unit_id
+      where ti.transfer_id = ${transferId}::uuid
+    )
+    select ul.line_id::text as line_id
+    from unit_lines ul
+    where (ul.pack_id is null or ul.pack_id not in (select id from whole_packs))
+      and (ul.carton_id is null or ul.carton_id not in (select id from whole_cartons))
+  `);
+  const toRow = (r: Row): TransferContainerRow => ({
+    code: r.code,
+    itemName: r.item_name,
+    bottles: r.bottles,
+    packs: r.packs,
+    received: r.received,
+    missing: r.missing,
+    cartonCode: r.carton_code,
+  });
+  const byCode = (a: TransferContainerRow, b: TransferContainerRow) => a.code.localeCompare(b.code);
+  return {
+    cartons: rows.filter((r) => r.kind === "carton").map(toRow).sort(byCode),
+    packs: rows.filter((r) => r.kind === "pack").map(toRow).sort(byCode),
+    looseItemIds: loose.map((r) => r.line_id),
   };
 }
 

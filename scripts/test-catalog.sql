@@ -32,6 +32,11 @@ insert into consumables.test_catalog (code, name, required_container_type) value
   ('RFT',    'Renal Function Test (RFT/U&E)',               'PLAIN'),
   ('LFT',    'Liver Function Test (LFT)',                   'PLAIN'),   -- was EDTA
   ('FBS',    'Fasting Blood Sugar(FBS)',                    'FLUORIDE'), -- was CITRATE
+  -- One combined test: the bench's hormone book has a column for each hormone and records only the ones done (a dash
+  -- for the rest). Container is a best guess, like the others, until the lab confirms it.
+  ('HORMONE','Hormone Profile',                            'PLAIN'),
+  -- Also one combined test: the Ca/PO4/uric acid book records only the columns done (a dash for the rest).
+  ('CA-PO4-UA','Calcium, Phosphate & Uric Acid',           'PLAIN'),
   -- Blood bank (already in the catalog)
   ('GXM',    'Blood Group & Genotype',                      'EDTA')      -- was PLAIN; confirm with your lab
 on conflict (code) do update
@@ -55,7 +60,7 @@ on conflict (code) do update
 update consumables.test_catalog
   set alternate_container_types = array['GEL'],
       updated_at = now()
-  where code in ('VDRL', 'RVS', 'HIV-RDT', 'HBSAG', 'WIDAL', 'LIPID', 'RFT', 'LFT')
+  where code in ('VDRL', 'RVS', 'HIV-RDT', 'HBSAG', 'WIDAL', 'LIPID', 'RFT', 'LFT', 'HORMONE', 'CA-PO4-UA')
     and required_container_type = 'PLAIN'
     and containers_confirmed = false
     and cardinality(alternate_container_types) = 0;

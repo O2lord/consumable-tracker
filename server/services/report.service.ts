@@ -236,9 +236,9 @@ export async function listOpenRequestBalances(
            rl.name as requesting_name,
            sl.name as store_name,
            it.name as item_name,
-           l.quantity_approved as approved,
-           l.quantity_dispatched as dispatched,
-           l.quantity_received as received,
+           l.quantity_approved::double precision as approved,
+           l.quantity_dispatched::double precision as dispatched,
+           l.quantity_received::double precision as received,
            r.reviewed_at as approved_at,
            floor(extract(epoch from (now() - coalesce(r.reviewed_at, r.created_at))) / 86400) as days_open,
            r.requesting_location_id,
@@ -405,13 +405,20 @@ export async function listLedgerMismatches(conn: DbOrTx = db()): Promise<LedgerM
   }));
 }
 
-/** Counts for the dashboard. */
-export async function getReportCounts(conn: DbOrTx = db()) {
+/** Counts for the dashboard. With a location, only that location's own: where the bottle or issue happened. */
+export async function getReportCounts(args: { locationId?: string } = {}, conn: DbOrTx = db()) {
+  const loc = args.locationId;
+  // v_unverified_issues carries the location's id; the override and mismatch views carry only its name.
+  const unverifiedWhere = loc ? sql`and location_id = ${loc}::uuid` : sql``;
+  const byName = (column: string) =>
+    loc ? sql`where ${sql.raw(column)} = (select name from consumables.locations where id = ${loc}::uuid)` : sql``;
   const [outstanding, unverified, overrides, mismatches] = await Promise.all([
-    listOutstandingIssued({}, conn).then((r) => r.length),
-    conn.execute<{ n: number }>(sql`select count(*)::int as n from consumables.v_unverified_issues where cleared_at is null`),
-    conn.execute<{ n: number }>(sql`select count(*)::int as n from consumables.v_issue_overrides`),
-    conn.execute<{ n: number }>(sql`select count(*)::int as n from consumables.v_unit_ledger_mismatch`),
+    listOutstandingIssued(loc ? { locationId: loc } : {}, conn).then((r) => r.length),
+    conn.execute<{ n: number }>(
+      sql`select count(*)::int as n from consumables.v_unverified_issues where cleared_at is null ${unverifiedWhere}`,
+    ),
+    conn.execute<{ n: number }>(sql`select count(*)::int as n from consumables.v_issue_overrides ${byName("location_name")}`),
+    conn.execute<{ n: number }>(sql`select count(*)::int as n from consumables.v_unit_ledger_mismatch ${byName("location_name")}`),
   ]);
   return {
     outstanding,

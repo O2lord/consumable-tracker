@@ -9,6 +9,7 @@ import { PackEquivalent } from "@/components/ui/PackEquivalent";
 import { ghostButtonClass, inputClass } from "@/components/ui/styles";
 import { UnitSwitch } from "@/components/ui/UnitSwitch";
 import { canSwitchUnit, describeRequestQuantity, isPackUnit, isPieceUnit, toRequestQuantity, type EntryUnit } from "@/lib/pack-size";
+import { acceptsDecimals } from "@/lib/units";
 
 export interface ItemOption {
   id: string;
@@ -17,7 +18,6 @@ export interface ItemOption {
   unit: string;
   /** Pieces in one pack, for the "(N pieces)" hint under a pack quantity. */
   packSize: number;
-  packSizeConfirmed: boolean;
 }
 
 export interface LocationOption {
@@ -152,6 +152,8 @@ export function RequestForm({
               ? toRequestQuantity(qty, row.entry, item.unit, item.packSize)
               : null;
           const enteredLabel = !item ? "" : row.entry === "alt" ? (packIsStock ? "Pieces" : "Pack") : item.unit;
+          // A litre, mL or kg item typed in its own unit can be asked for in parts (0.5 litre).
+          const inParts = Boolean(item) && row.entry === "stock" && acceptsDecimals(item?.unit);
           return (
             <div key={row.key} className="flex flex-col gap-1">
               <div className="grid grid-cols-[1fr_auto] items-center gap-2 sm:grid-cols-[1fr_16rem_auto]">
@@ -169,12 +171,12 @@ export function RequestForm({
                   <input
                     name="quantity"
                     type="number"
-                    inputMode="numeric"
-                    min={1}
-                    step={1}
+                    inputMode={inParts ? "decimal" : "numeric"}
+                    min={inParts ? 0 : 1}
+                    step={inParts ? "any" : 1}
                     value={row.quantity}
                     onChange={(e) => update(row.key, { quantity: e.target.value })}
-                    className={`${inputClass} w-20`}
+                    className={`${inputClass} ${inParts ? "w-24" : "w-20"}`}
                     aria-label={item ? `Quantity of ${item.name} in ${enteredLabel}` : "Quantity"}
                   />
                   <input type="hidden" name="entryUnit" value={row.entry} />
@@ -219,11 +221,6 @@ export function RequestForm({
               ) : converted && item ? (
                 <p className="text-xs text-zinc-500">
                   Requested as {describeRequestQuantity(converted.quantity, item.unit, converted.inPieces)}
-                  {item.packSizeConfirmed ? null : (
-                    <span className="ml-1 rounded-full bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">
-                      unconfirmed
-                    </span>
-                  )}
                 </p>
               ) : item && switchable && !canConvert ? (
                 <p className="text-xs text-zinc-500">
@@ -231,7 +228,7 @@ export function RequestForm({
                 </p>
               ) : item && Number.isFinite(qty) && qty > 0 ? (
                 <p className="text-xs">
-                  <PackEquivalent quantity={qty} unit={item.unit} packSize={item.packSize} confirmed={item.packSizeConfirmed} />
+                  <PackEquivalent quantity={qty} unit={item.unit} packSize={item.packSize} />
                 </p>
               ) : null}
             </div>

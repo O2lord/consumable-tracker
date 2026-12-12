@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { requirePermission } from "@/server/auth/session";
+import { formatQuantity } from "@/lib/units";
 import { env } from "@/server/env";
 import { listOpenRequestBalances, listOutstandingIssued } from "@/server/services/report.service";
 import { tableClass, tdClass, thClass } from "@/components/ui/styles";
@@ -28,12 +29,7 @@ export default async function OutstandingPage({
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-[22px] font-bold tracking-tight">Outstanding</h1>
-        <p className="mt-1 max-w-3xl text-sm text-zinc-500">
-          Bottles issued and not yet returned, and stock the store approved for a request but has not sent.
-        </p>
-      </div>
+      <h1 className="sr-only">Outstanding</h1>
 
       <Tabs
         label="Outstanding"
@@ -45,11 +41,6 @@ export default async function OutstandingPage({
             count: rows.length,
             content: (
       <div className="flex flex-col gap-6">
-        <p className="max-w-3xl text-sm text-zinc-500">
-          Serialized items issued more than {hours} hours ago and not yet returned, longest first. Each one should come
-          back as used, unused or unusable, or be voided if its investigation was cancelled. The threshold is the
-          OUTSTANDING_HOURS setting.
-        </p>
 
       <div className="grid gap-4 sm:grid-cols-3">
         <StatCard value={rows.length} label="overdue bottles" tone={rows.length > 0 ? "warn" : "ok"} />
@@ -108,10 +99,6 @@ export default async function OutstandingPage({
             count: openRequestCount,
             content: (
       <div className="flex flex-col gap-6">
-        <p className="max-w-3xl text-sm text-zinc-500">
-          Items on approved stock requests that the store has not sent yet, oldest first. Closed lines are not shown.
-          &quot;In transit&quot; is stock already dispatched but not yet counted at the requesting location.
-        </p>
 
       <div className="grid gap-4 sm:grid-cols-3">
         <StatCard value={openRequestCount} label="requests with stock still to send" tone={openRequestCount > 0 ? "warn" : "ok"} />
@@ -145,10 +132,10 @@ export default async function OutstandingPage({
                 <td className={tdClass}>{b.itemName}</td>
                 <td className={tdClass}>{b.requestingName}</td>
                 <td className={tdClass}>{b.storeName}</td>
-                <td className={tdClass}>{b.approved}</td>
-                <td className={tdClass}>{b.dispatched}</td>
+                <td className={tdClass}>{formatQuantity(b.approved)}</td>
+                <td className={tdClass}>{formatQuantity(b.dispatched)}</td>
                 <td className={tdClass}>
-                  <Tag tone="warn">{b.openBalance}</Tag>
+                  <Tag tone="warn">{formatQuantity(b.openBalance)}</Tag>
                 </td>
                 <td className={tdClass}>{b.inTransit > 0 ? b.inTransit : "-"}</td>
                 <td className={tdClass}>{b.daysOpen}</td>

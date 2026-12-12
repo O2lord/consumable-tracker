@@ -1,10 +1,11 @@
 import "server-only";
+import { cacheLife, cacheTag } from "next/cache";
 import { and, asc, count, eq, gt, inArray, isNotNull, like, ne } from "drizzle-orm";
 import { db } from "../db/client";
 import { isUniqueViolation } from "../db/errors";
 import { batches, events, itemTypes, locations, testStandardItems, units, voidReasons } from "../db/schema";
 import { NotFoundError, ValidationError } from "../domain/errors";
-import { PROTECTED_VOID_REASONS } from "../domain/types";
+import { PROTECTED_VOID_REASONS, type Actor } from "../domain/types";
 import type {
   ItemTypeInput,
   ItemTypeUpdate,
@@ -14,6 +15,8 @@ import type {
 } from "../../types/admin";
 import type { DbOrTx } from "../audit/events";
 import { suggestLabelCode } from "../../lib/item-label-code";
+import { acceptsDecimals, planUnitChange, quantityProblem, roundQuantity, scaleQuantityUp } from "../../lib/units";
+import { rescaleItemStock } from "./unit-change.service";
 
 // Admin-maintained reference data: locations, item types and void reasons.
 // The caller checks the manage_* permission; these functions only enforce data rules.
@@ -21,14 +24,28 @@ import { suggestLabelCode } from "../../lib/item-label-code";
 /** Unit states in which a unit still physically exists somewhere and needs accounting for. */
 const LIVE_UNIT_STATES = ["IN_STOCK", "IN_TRANSIT", "MISSING_IN_TRANSIT", "ISSUED"] as const;
 
+/**
+ * The three lists below are read on almost every page and change only when an admin edits them, so they are kept in
+ * the server's cache (tag `catalog`). The admin actions call `updateTag(CATALOG_TAG)` after a change, so edits show
+ * at once; the lifetime is only a safety net. They always read from the database pool, never from a transaction,
+ * so code that must see its own uncommitted writes should query the tables directly.
+ */
+export const CATALOG_TAG = "catalog";
+
 // --- locations ---------------------------------------------------------------
 
-export async function listLocations(conn: DbOrTx = db()) {
-  return conn.select().from(locations).orderBy(asc(locations.code));
+export async function listLocations() {
+  "use cache";
+  cacheTag(CATALOG_TAG);
+  cacheLife("minutes");
+  return db().select().from(locations).orderBy(asc(locations.code));
 }
 
-export async function listActiveLocations(conn: DbOrTx = db()) {
-  return conn.select().from(locations).where(eq(locations.active, true)).orderBy(asc(locations.name));
+export async function listActiveLocations() {
+  "use cache";
+  cacheTag(CATALOG_TAG);
+  cacheLife("minutes");
+  return db().select().from(locations).where(eq(locations.active, true)).orderBy(asc(locations.name));
 }
 
 function checkExternalMapping(input: { externalSystem?: string; externalId?: string }) {
@@ -100,14 +117,40 @@ export async function setLocationActive(id: string, active: boolean, conn: DbOrT
   await conn.update(locations).set({ active }).where(eq(locations.id, id));
 }
 
+// --- labs ----------------------------------------------------------------------
+
+/**
+ * Checks that an item or test is being given real labs: locations of type LAB. Returns the ids to store, without
+ * repeats (an empty list means every lab). A lab that has been switched off can still stay on rows that already use it;
+ * it just cannot be added to a different row, which `currentLabIds` allows for.
+ */
+export async function resolveLabIds(conn: DbOrTx, labIds: readonly string[], currentLabIds: readonly string[] = []): Promise<string[]> {
+  const wanted = [...new Set(labIds)];
+  if (wanted.length === 0) return [];
+  const found = await conn
+    .select({ id: locations.id, type: locations.type, active: locations.active })
+    .from(locations)
+    .where(inArray(locations.id, wanted));
+  const byId = new Map(found.map((l) => [l.id, l] as const));
+  for (const id of wanted) {
+    const lab = byId.get(id);
+    if (!lab || lab.type !== "LAB") throw new ValidationError("Choose labs from the list. Labs are the locations of type LAB");
+    if (!lab.active && !currentLabIds.includes(id)) throw new ValidationError("A lab you chose is switched off. Choose another");
+  }
+  return wanted;
+}
+
 // --- item types --------------------------------------------------------------
 
 export async function listItemTypes(conn: DbOrTx = db()) {
   return conn.select().from(itemTypes).orderBy(asc(itemTypes.code));
 }
 
-export async function listActiveItemTypes(conn: DbOrTx = db()) {
-  return conn.select().from(itemTypes).where(eq(itemTypes.active, true)).orderBy(asc(itemTypes.name));
+export async function listActiveItemTypes() {
+  "use cache";
+  cacheTag(CATALOG_TAG);
+  cacheLife("minutes");
+  return db().select().from(itemTypes).where(eq(itemTypes.active, true)).orderBy(asc(itemTypes.name));
 }
 
 /** Label codes other items already use (all of them, or all but `exceptId`), with the item that has each one. */
@@ -143,6 +186,9 @@ export async function ensureLabelCode(
   itemType: { id: string; name: string; labelCode: string | null },
 ): Promise<string> {
   if (itemType.labelCode) return itemType.labelCode;
+  // The item may come from the cached list, so check the database before handing out a new code.
+  const [fresh] = await conn.select({ labelCode: itemTypes.labelCode }).from(itemTypes).where(eq(itemTypes.id, itemType.id));
+  if (fresh?.labelCode) return fresh.labelCode;
   const labelCode = await pickLabelCode(conn, itemType.name, itemType.id);
   await conn.update(itemTypes).set({ labelCode }).where(eq(itemTypes.id, itemType.id));
   return labelCode;
@@ -174,8 +220,18 @@ function testCounting(input: { testsPerUnit?: number; trackingMode: string; pack
   };
 }
 
+/** The reorder level to store: rounded, and whole unless the item is counted in a measured unit (litre, mL, kg ...). */
+function checkedReorderLevel(input: { reorderLevel: number; unitOfMeasure: string }): number {
+  const level = roundQuantity(input.reorderLevel);
+  const problem = quantityProblem(level, acceptsDecimals(input.unitOfMeasure), { allowZero: true });
+  if (problem) throw new ValidationError(`Reorder level: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+  return level;
+}
+
 export async function createItemType(input: ItemTypeInput, conn: DbOrTx = db()) {
   const counting = testCounting(input);
+  const reorder = checkedReorderLevel(input);
+  const labIds = await resolveLabIds(conn, input.labIds);
   // Only serial items have bottle labels. One that is not told its code is given a suggestion from its name.
   let labelCode: string | null = null;
   if (input.trackingMode === "SERIAL") {
@@ -191,16 +247,16 @@ export async function createItemType(input: ItemTypeInput, conn: DbOrTx = db()) 
       .insert(itemTypes)
       .values({
         code: input.code,
+        labIds,
         labelCode,
         name: input.name,
         category: input.category,
         trackingMode: input.trackingMode,
-        containerType: input.containerType ?? null,
+        containerType: input.category === "SAMPLE_CONTAINER" ? (input.containerType ?? null) : null,
         unitOfMeasure: input.unitOfMeasure,
-        reorderLevel: input.reorderLevel,
+        reorderLevel: reorder,
         allowedServiceRoles: input.allowedServiceRoles.length > 0 ? input.allowedServiceRoles : null,
         packSize: counting.packSize,
-        packSizeConfirmed: input.packSizeConfirmed,
         packsPerCarton: input.packsPerCarton ?? null,
         testsPerUnit: counting.testsPerUnit,
         coldStorage: input.coldStorage,
@@ -214,10 +270,31 @@ export async function createItemType(input: ItemTypeInput, conn: DbOrTx = db()) 
   }
 }
 
-export async function updateItemType(input: ItemTypeUpdate, conn: DbOrTx = db()) {
+/**
+ * Saves an item type. Changing its unit of measure between two measured units of one kind (litre to mL) carries the
+ * stock, batch quantities, par levels, per-test quantities and the reorder level into the new unit in the same
+ * transaction (see unit-change.service.ts); it needs `actor`, who the adjustments are recorded against. A unit change
+ * that is only a label (each to Pack) converts nothing, as before. `stockRescaled` is how many shelf lines were converted.
+ */
+export async function updateItemType(input: ItemTypeUpdate, conn: DbOrTx = db(), actor?: Actor) {
   const counting = testCounting(input);
+  const reorder = checkedReorderLevel(input);
   const [current] = await conn.select().from(itemTypes).where(eq(itemTypes.id, input.id));
   if (!current) throw new NotFoundError("Item type");
+  const labIds = await resolveLabIds(conn, input.labIds, current.labIds);
+
+  const unitPlan = planUnitChange(current.unitOfMeasure, input.unitOfMeasure);
+  if (unitPlan.kind === "INCOMPATIBLE") {
+    const [held] = await conn.select({ n: count() }).from(batches).where(eq(batches.itemTypeId, current.id));
+    if ((held?.n ?? 0) > 0) {
+      throw new ValidationError(
+        `Stock of ${current.name} already exists in ${current.unitOfMeasure}, which cannot be carried into ${input.unitOfMeasure}. Choose a unit of the same kind`,
+      );
+    }
+  }
+  if (unitPlan.kind === "RESCALE" && !actor) {
+    throw new ValidationError("Changing the unit converts stock, which has to be recorded against a signed-in user");
+  }
 
   if (current.trackingMode !== input.trackingMode) {
     const [row] = await conn.select({ n: count() }).from(batches).where(eq(batches.itemTypeId, current.id));
@@ -256,20 +333,29 @@ export async function updateItemType(input: ItemTypeUpdate, conn: DbOrTx = db())
     }
   }
 
-  const [row] = await conn
+  const save = async (c: DbOrTx) => {
+  let stockRescaled = 0;
+  // The reorder level on the form is in the old unit unless the admin changed it while changing the unit.
+  let reorderLevel = reorder;
+  if (unitPlan.kind === "RESCALE") {
+    const done = await rescaleItemStock(c, current, input.unitOfMeasure, unitPlan, actor as Actor);
+    stockRescaled = done.stockLines;
+    if (reorder === roundQuantity(current.reorderLevel)) reorderLevel = scaleQuantityUp(current.reorderLevel, unitPlan);
+  }
+  const [row] = await c
     .update(itemTypes)
     .set({
       name: input.name,
+      labIds,
       labelCode,
       category: input.category,
       trackingMode: input.trackingMode,
-      containerType: input.containerType ?? null,
+      containerType: input.category === "SAMPLE_CONTAINER" ? (input.containerType ?? null) : null,
       unitOfMeasure: input.unitOfMeasure,
-      reorderLevel: input.reorderLevel,
+      reorderLevel,
       allowedServiceRoles: input.allowedServiceRoles.length > 0 ? input.allowedServiceRoles : null,
       // Pack size is display information until pieces move; after that it is locked (checked above).
       packSize: counting.packSize,
-      packSizeConfirmed: input.packSizeConfirmed,
       // Only affects deliveries received from now on, so it is never locked.
       packsPerCarton: input.packsPerCarton ?? null,
       testsPerUnit: counting.testsPerUnit,
@@ -281,9 +367,11 @@ export async function updateItemType(input: ItemTypeUpdate, conn: DbOrTx = db())
   // A bench supply is never listed against a test, so making an item one takes it off any list it was on.
   // Stock is untouched.
   if (counting.benchSupply && !current.benchSupply) {
-    await conn.delete(testStandardItems).where(eq(testStandardItems.itemTypeId, input.id));
+    await c.delete(testStandardItems).where(eq(testStandardItems.itemTypeId, input.id));
   }
-  return row;
+  return { ...row, stockRescaled };
+  };
+  return unitPlan.kind === "RESCALE" ? conn.transaction(save) : save(conn);
 }
 
 /** Deactivating hides the type from new stock-in; existing stock and history are untouched. */

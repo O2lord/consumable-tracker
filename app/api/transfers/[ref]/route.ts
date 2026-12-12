@@ -13,7 +13,7 @@ import { renderSlipPdf, renderTransferLabelPdf } from "@/lib/slip-pdf";
 // still open they do not get the dispatched quantity of bulk items (counts stay blind).
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ ref: string }> }) {
-  const auth = await guard("dispatch", "receive", "view_discrepancies", "view_reports");
+  const auth = await guard("dispatch", "view_transfers", "receive", "view_discrepancies", "view_reports");
   if (auth.error) return auth.error;
   const { session } = auth;
   const { ref } = await params;

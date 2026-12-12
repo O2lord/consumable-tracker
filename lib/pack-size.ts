@@ -1,6 +1,8 @@
 // Piece equivalents for items counted in packs (corrections C3). Display only: the ledger counts in the item's
 // own unit and never converts, so nothing here ever changes a stock figure.
 
+import { acceptsDecimals, quantityProblem } from "./units";
+
 /** True for an item whose stock unit is a pack ("Pack", "Packs"). */
 export function isPackUnit(unit: string | null | undefined): boolean {
   return /^packs?$/i.test((unit ?? "").trim());
@@ -291,6 +293,20 @@ export function receiveChoices(item: ReceiveItem): ReceiveChoices {
 }
 
 /**
+ * True when a line is counted in parts of a measured unit: an item in litres, mL or kg, received by its own unit (or as
+ * "pieces", which is the same thing for it). Such a line may hold decimals (2.5 litres). Packs, rolls, tests and
+ * anything received by carton or pack stay whole numbers.
+ */
+export function countsInParts(args: ReceiveItem, entry: ReceiveEntry | undefined): boolean {
+  return (
+    (entry === undefined || entry === "pieces") &&
+    acceptsDecimals(args.unit) &&
+    containerTestsOf(args.testsPerUnit) === null &&
+    piecesPerStockUnit(args.unit, args.packSize) === 1
+  );
+}
+
+/**
  * Turns a quantity typed in cartons, packs or pieces into the item's own stock unit (what the ledger records).
  * `cartons` is how many cartons were counted, or null when the line was not counted in cartons. Pieces that do not
  * come to a whole number of packs are refused for a pack item: stock comes in as whole packs.
@@ -299,7 +315,13 @@ export function toReceivedQuantity(
   args: ReceiveItem & { entry: ReceiveEntry; quantity: number },
 ): { quantity: number; cartons: number | null } | { error: string } {
   const { entry, quantity } = args;
-  if (!Number.isInteger(quantity) || quantity < 1) return { error: "Enter a whole-number quantity" };
+  const inParts = countsInParts(args, entry);
+  if (inParts) {
+    const problem = quantityProblem(quantity, true);
+    if (problem) return { error: problem };
+  } else if (!Number.isInteger(quantity) || quantity < 1) {
+    return { error: "Enter a whole-number quantity" };
+  }
   // A reagent container is one stock unit: counting 5 containers is 5, never 5 x its tests.
   const perPack = receivedPiecesPerPack(args);
 
@@ -319,7 +341,7 @@ export function toReceivedQuantity(
   }
 
   const perStock = containerTestsOf(args.testsPerUnit) !== null ? 1 : piecesPerStockUnit(args.unit, args.packSize);
-  if (pieces % perStock !== 0) {
+  if (!inParts && pieces % perStock !== 0) {
     return {
       error: `${pieces.toLocaleString("en-GB")} pieces is not a whole number of packs (${perStock.toLocaleString("en-GB")} pieces per pack). Stock comes in as whole packs: loose pieces only appear when a pack is opened and part of it is sent`,
     };
@@ -366,7 +388,12 @@ export function planReceipt(
   let quantity: number;
   let cartons = 0;
   if (args.entry === undefined) {
-    if (!Number.isInteger(args.quantity) || args.quantity < 1) return { error: "Enter a whole-number quantity" };
+    if (countsInParts(args, undefined) && !args.serial) {
+      const problem = quantityProblem(args.quantity, true);
+      if (problem) return { error: problem };
+    } else if (!Number.isInteger(args.quantity) || args.quantity < 1) {
+      return { error: "Enter a whole-number quantity" };
+    }
     quantity = args.quantity;
   } else {
     const converted = toReceivedQuantity({ ...args, entry: args.entry });
@@ -376,6 +403,8 @@ export function planReceipt(
   }
 
   let packs = 0;
+  // A bottle is tracked one by one, so a serialized item can never hold a part.
+  if (args.serial && !Number.isInteger(quantity)) return { error: "Enter a whole-number quantity" };
   if (args.serial) {
     if (args.entry !== undefined && args.entry !== "pieces" && perPack > 1 && quantity % perPack === 0) {
       packs = quantity / perPack;
@@ -391,5 +420,30 @@ export function planReceipt(
     packsPerCarton,
     piecesPerPack: containerTests ?? perPack,
   };
+}
+
+/**
+ * How a line is split so that no batch makes more than `maxLabels` bottle or pack labels. Returns the quantity of each
+ * batch, counted in the same thing the line was typed in (cartons, packs or pieces), adding up to `quantity`. One
+ * entry means no split: either the line already fits, or even one unit of it is too big to divide (a single carton of
+ * more than `maxLabels` bottles), which the caller must refuse. Shared by the form's preview and the server so they
+ * always agree.
+ *
+ * Labels grow in step with the quantity typed, so `chunk` of the typed units make at most `maxLabels` labels. Cartons
+ * are never cut, and pieces of a pack item stay whole packs, because the chunk keeps the same ratio as the line.
+ */
+export function splitReceiptQuantity(plan: ReceiptPlan, quantity: number, maxLabels: number): number[] {
+  const biggest = Math.max(plan.items, plan.packs);
+  if (!(quantity > 0) || biggest <= maxLabels) return [quantity];
+  const chunk = Math.floor((maxLabels * quantity) / biggest);
+  if (chunk < 1) return [quantity];
+  const parts: number[] = [];
+  let left = quantity;
+  while (left > chunk) {
+    parts.push(chunk);
+    left -= chunk;
+  }
+  parts.push(left);
+  return parts;
 }
 

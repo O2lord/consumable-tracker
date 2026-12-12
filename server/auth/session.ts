@@ -2,13 +2,15 @@ import "server-only";
 import { cache } from "react";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { eq } from "drizzle-orm";
+import { connection } from "next/server";
+import { eq, sql } from "drizzle-orm";
 import { env } from "../env";
 import { db, resetSql } from "../db/client";
 import { locations, roles, users } from "../db/schema";
 import type { UserRole } from "../domain/types";
 import { staffIdToEmail, normalizeStaffId } from "../../lib/staff-id";
 import { ADMIN_PERMISSIONS, can, canWorkAtAnyLocation, registerRole, type Permission } from "./permissions";
+import { verifyAccessTokenLocally } from "./jwt";
 
 // Session handling on top of Supabase Auth (GoTrue), using its REST API directly.
 // Staff log in with their staff ID; it maps to a synthetic email (lib/staff-id.ts).
@@ -19,6 +21,10 @@ import { ADMIN_PERMISSIONS, can, canWorkAtAnyLocation, registerRole, type Permis
 // (Supabase default: 1 hour, see Project Settings > JWT), staff log in again.
 
 const ACCESS_COOKIE = "ct-access";
+// Only set when the person ticks "Keep me logged in". proxy.ts trades it for a new access token when the
+// access cookie has expired, so the person stays signed in for REMEMBER_DAYS without typing the password.
+const REFRESH_COOKIE = "ct-refresh";
+const REMEMBER_DAYS = 30;
 
 /**
  * How long to wait for each Supabase Auth attempt, and how many attempts to make. A connection that stalls while
@@ -28,15 +34,116 @@ const ACCESS_COOKIE = "ct-access";
 const AUTH_ATTEMPT_TIMEOUT_MS = 6000;
 const AUTH_ATTEMPTS = 3;
 
+/**
+ * Short-lived memory of sessions that were just verified, keyed by access token. Without it every request pays two
+ * round trips to Ireland (Supabase Auth, then the profile query) before it does any work. With it, a person who is
+ * clicking or scanning pays them at most once per SESSION_CACHE_TTL_MS.
+ *
+ * Trade-off: for up to that long, a deactivated account, an edited role or a changed work location is not noticed
+ * by this server process. Signing out clears the entry at once, and so does `forgetSession` (call it after an
+ * admin changes a user or role if the change must apply immediately). The token is held in memory only.
+ */
+const SESSION_CACHE_TTL_MS = 30_000;
+const SESSION_CACHE_MAX = 500;
+
+/**
+ * Outage fallback. When Supabase Auth or the database cannot be reached, a session that was verified within this
+ * long is trusted instead of failing the page, so a flaky network does not lock staff out mid-shift. It is only
+ * used when the check itself cannot be made: while the servers answer, every session older than
+ * SESSION_CACHE_TTL_MS is verified afresh as before. The cost is that during an outage a deactivated account or an
+ * edited role is not noticed for up to this long. The access token's own expiry is still honoured.
+ */
+const SESSION_STALE_GRACE_MS = 5 * 60_000;
+
+type CachedSession = { session: Session; expires: number; verifiedAt: number };
+// Kept on globalThis so a hot reload in development does not empty it.
+const globalCache = globalThis as typeof globalThis & { __ctSessionCache?: Map<string, CachedSession> };
+const sessionCache = (globalCache.__ctSessionCache ??= new Map<string, CachedSession>());
+
+function cachedSession(token: string): Session | null {
+  const hit = sessionCache.get(token);
+  if (!hit) return null;
+  if (hit.expires > Date.now()) return hit.session;
+  // Past the fresh window but kept for the outage fallback, until the grace period ends too.
+  if (Date.now() - hit.verifiedAt > SESSION_STALE_GRACE_MS) sessionCache.delete(token);
+  return null;
+}
+
+/** True when the access token's `exp` has passed, or it cannot be read. Not a verification, only a sanity check. */
+function tokenExpired(token: string): boolean {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return true;
+    const { exp } = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { exp?: number };
+    return typeof exp === "number" && exp * 1000 <= Date.now();
+  } catch {
+    return true;
+  }
+}
+
+/** A session verified within the grace period, for use only when Supabase cannot be reached. */
+function staleSession(token: string): Session | null {
+  const hit = sessionCache.get(token);
+  if (!hit) return null;
+  if (Date.now() - hit.verifiedAt > SESSION_STALE_GRACE_MS || tokenExpired(token)) {
+    sessionCache.delete(token);
+    return null;
+  }
+  return hit.session;
+}
+
+function rememberSession(token: string, session: Session) {
+  if (sessionCache.size >= SESSION_CACHE_MAX) {
+    const now = Date.now();
+    for (const [key, value] of sessionCache) if (now - value.verifiedAt > SESSION_STALE_GRACE_MS) sessionCache.delete(key);
+    // Still full of live entries: drop the oldest.
+    if (sessionCache.size >= SESSION_CACHE_MAX) {
+      const oldest = sessionCache.keys().next().value;
+      if (oldest !== undefined) sessionCache.delete(oldest);
+    }
+  }
+  const now = Date.now();
+  sessionCache.set(token, { session, expires: now + SESSION_CACHE_TTL_MS, verifiedAt: now });
+}
+
+/** Drops every remembered session, so the next request of each person is checked afresh. */
+export function forgetSession(userId?: string) {
+  if (!userId) {
+    sessionCache.clear();
+    return;
+  }
+  for (const [key, value] of sessionCache) if (value.session.userId === userId) sessionCache.delete(key);
+}
+
+/**
+ * Patches what is remembered for a person after they switch work location, instead of forgetting it. The new location
+ * is already checked and saved, so the next request can use it without asking Supabase Auth and the database for the
+ * same session again (two trips to Ireland). Freshness windows are left as they were.
+ */
+export function updateCachedWorkLocation(userId: string, workLocationId: string) {
+  for (const [key, value] of sessionCache) {
+    if (value.session.userId !== userId) continue;
+    // Someone who cannot work anywhere has no separate "home" to keep: both follow the switch (see toRestrictedSession).
+    const moved = canWorkAtAnyLocation(value.session.role)
+      ? { workLocationId }
+      : { workLocationId, homeLocationId: workLocationId };
+    sessionCache.set(key, { ...value, session: { ...value.session, ...moved } });
+  }
+}
+
 /** fetch with a per-attempt timeout and retries on network errors (not on HTTP error responses). */
-async function fetchAuth(input: string, init: Omit<RequestInit, "signal">): Promise<Response> {
+async function fetchAuth(input: string, init: Omit<RequestInit, "signal">, attempts = AUTH_ATTEMPTS): Promise<Response> {
   let lastErr: unknown;
-  for (let attempt = 1; attempt <= AUTH_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       return await fetch(input, { ...init, signal: AbortSignal.timeout(AUTH_ATTEMPT_TIMEOUT_MS) });
     } catch (err) {
+      // Next.js rejects fetches that are still running when a prerender ends. That is not a network fault, so
+      // retrying is pointless and only floods the log. getSession waits for a real request (connection()) before
+      // it gets here, so this should not happen; if it does, fail at once instead of retrying.
+      if (err instanceof Error && err.message.includes("prerender")) throw err;
       lastErr = err;
-      if (attempt < AUTH_ATTEMPTS) console.warn(`[auth] attempt ${attempt}/${AUTH_ATTEMPTS} failed, retrying`);
+      if (attempt < attempts) console.warn(`[auth] attempt ${attempt}/${attempts} failed, retrying`);
     }
   }
   throw lastErr;
@@ -73,14 +180,25 @@ export interface Session {
   role: UserRole;
   /** The role's name as admins have written it, for showing to people. */
   roleName: string;
-  /** Where the person belongs. Several checks (receiving, requests, access to a page) rely on this one. */
+  /**
+   * Where the person belongs, and what several checks (receiving, requests, access to a page) compare against. For a
+   * role that can work at any location it is their real home location. For anyone else it is the location they are
+   * working at right now: their home location, or another of their assigned locations once they have switched to it
+   * in the app bar. That way every "own location only" check follows the switch without being changed.
+   */
   homeLocationId: string | null;
   /**
    * Where the person is working right now. For someone who may work at any location it is the one they chose in
    * the app bar, as long as that location is still active; otherwise, and for everyone else, it is their home
-   * location. Issue, Return, Void, Used for test, Stock and the Chrome extension all work at this location.
+   * location (for a person with several assigned locations, the one they switched to). Issue, Return, Void, Used for
+   * test, Stock and the Chrome extension all work at this location.
    */
   workLocationId: string | null;
+  /**
+   * For someone who cannot work at any location but has been given several: every location they may switch between
+   * (home first). Empty for everyone else, who have nothing to switch.
+   */
+  locationChoices: string[];
 }
 
 function authConfig() {
@@ -91,13 +209,13 @@ function authConfig() {
   return { url: SUPABASE_URL.replace(/\/$/, ""), apikey: SUPABASE_ANON_KEY };
 }
 
-export type SignInResult = { ok: true } | { ok: false; message: string };
+export type SignInResult = { ok: true; role: string } | { ok: false; message: string };
 
 const BAD_CREDENTIALS: SignInResult = { ok: false, message: "Staff ID or password is incorrect." };
 const BAD_CREDENTIALS_MESSAGE = "Staff ID or password is incorrect.";
 
 /** Verifies the staff ID and password with Supabase Auth and starts a session. Call from a server action. */
-export async function signIn(staffIdInput: string, password: string): Promise<SignInResult> {
+export async function signIn(staffIdInput: string, password: string, remember = false): Promise<SignInResult> {
   const staffId = normalizeStaffId(staffIdInput);
   if (!staffId || !password) return BAD_CREDENTIALS;
 
@@ -128,7 +246,12 @@ export async function signIn(staffIdInput: string, password: string): Promise<Si
     if (res.status >= 500) return { ok: false, message: "Login is unavailable right now. Try again shortly." };
     return BAD_CREDENTIALS;
   }
-  const body = (await res.json()) as { access_token?: string; expires_in?: number; user?: { id?: string } };
+  const body = (await res.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    user?: { id?: string };
+  };
   if (!body.access_token || !body.user?.id) return BAD_CREDENTIALS;
 
   // A valid Supabase login is not enough: the person needs an active tracker account.
@@ -141,18 +264,32 @@ export async function signIn(staffIdInput: string, password: string): Promise<Si
   }
   if (!profile) return { ok: false, message: "This account is not active in the tracker." };
 
-  (await cookies()).set(ACCESS_COOKIE, body.access_token, {
+  const jar = await cookies();
+  jar.set(ACCESS_COOKIE, body.access_token, {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: body.expires_in ?? 3600,
   });
-  return { ok: true };
+  if (remember && body.refresh_token) {
+    jar.set(REFRESH_COOKIE, body.refresh_token, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: REMEMBER_DAYS * 24 * 60 * 60,
+    });
+  } else {
+    jar.delete(REFRESH_COOKIE);
+  }
+  return { ok: true, role: profile.role };
 }
 
 /** How long one profile query may take before the connection is treated as dead. */
 const PROFILE_QUERY_TIMEOUT_MS = 8000;
+/** The single attempt made when a recently verified session is available as a fallback. */
+const PROFILE_QUICK_TIMEOUT_MS = 4000;
 
 /** Rejects if `work` has not finished in `ms`. The work itself is not cancelled; the pool reset below drops its socket. */
 function withTimeout<T>(work: PromiseLike<T>, ms: number): Promise<T> {
@@ -175,20 +312,28 @@ function withTimeout<T>(work: PromiseLike<T>, ms: number): Promise<T> {
  * Runs the profile query with a time limit. If it stalls or fails (usually a socket the network dropped while
  * idle), the pool is reset and the query is tried once more on a fresh connection.
  */
-async function queryProfileResilient(userId: string) {
+async function queryProfileResilient(userId: string, quick = false) {
+  // `quick` is for a caller that has a recently verified session to fall back on: one shorter attempt, then fail,
+  // instead of waiting out two long ones. The pool is still reset so the next request starts on a fresh connection.
+  const timeoutMs = quick ? PROFILE_QUICK_TIMEOUT_MS : PROFILE_QUERY_TIMEOUT_MS;
   try {
-    return await withTimeout(queryProfile(userId), PROFILE_QUERY_TIMEOUT_MS);
+    return await withTimeout(queryProfile(userId), timeoutMs);
   } catch (err) {
+    if (quick) {
+      logUnreachable("loadProfile: quick attempt failed", err);
+      await resetSql();
+      throw err;
+    }
     logUnreachable("loadProfile: first attempt failed, retrying on a fresh connection", err);
     await resetSql();
-    return await withTimeout(queryProfile(userId), PROFILE_QUERY_TIMEOUT_MS);
+    return await withTimeout(queryProfile(userId), timeoutMs);
   }
 }
 
-async function loadProfile(userId: string): Promise<Session | null> {
+async function loadProfile(userId: string, quick = false): Promise<Session | null> {
   let rows;
   try {
-    rows = await queryProfileResilient(userId);
+    rows = await queryProfileResilient(userId, quick);
   } catch (err) {
     logUnreachable("loadProfile: database query failed", err);
     throw new ServiceUnavailableError();
@@ -209,6 +354,9 @@ function queryProfile(userId: string) {
       homeLocationId: users.homeLocationId,
       chosenLocationId: users.workLocationId,
       chosenLocationActive: locations.active,
+      // The other locations this person was given, only the ones still active, as one comma-separated text so they
+      // arrive in the same trip as the rest of the row (an array column would need a second query to check "active").
+      activeExtraLocations: sql<string>`coalesce((select string_agg(l.id::text, ',') from consumables.locations l where l.id = any(${users.extraLocationIds}) and l.active), '')`,
       roleName: roles.name,
       rolePermissions: roles.permissions,
       roleLocked: roles.locked,
@@ -226,8 +374,8 @@ function toSession(row: Awaited<ReturnType<typeof queryProfile>>[number]): Sessi
   registerRole(row.role, row.roleLocked ? ADMIN_PERMISSIONS : row.rolePermissions);
   // The chosen location only counts for someone who may work anywhere (a role change can take that away) and
   // while it is still active (an admin may have switched it off). Otherwise the person is at their home location.
-  const chosen =
-    row.chosenLocationId && row.chosenLocationActive && canWorkAtAnyLocation(row.role) ? row.chosenLocationId : null;
+  if (!canWorkAtAnyLocation(row.role)) return toRestrictedSession(row);
+  const chosen = row.chosenLocationId && row.chosenLocationActive ? row.chosenLocationId : null;
   return {
     userId: row.id,
     staffId: row.staffId,
@@ -236,33 +384,104 @@ function toSession(row: Awaited<ReturnType<typeof queryProfile>>[number]): Sessi
     roleName: row.roleName,
     homeLocationId: row.homeLocationId,
     workLocationId: chosen ?? row.homeLocationId,
+    locationChoices: [],
+  };
+}
+
+/**
+ * A role that cannot work at any location works at home, or at one of the other locations an admin gave the person
+ * (Admin > Users > "Also works at"). The one they picked in the app bar counts only while it is still one of theirs and
+ * active. Both homeLocationId and workLocationId are set to where they are working now, so every check that compares
+ * against "their location" follows the switch (see the note on Session.homeLocationId).
+ */
+function toRestrictedSession(row: Awaited<ReturnType<typeof queryProfile>>[number]): Session {
+  const extras = row.activeExtraLocations ? row.activeExtraLocations.split(",") : [];
+  const choices = [...new Set([row.homeLocationId, ...extras].filter((id): id is string => Boolean(id)))];
+  const chosen = row.chosenLocationId && choices.includes(row.chosenLocationId) ? row.chosenLocationId : null;
+  const at = chosen ?? choices[0] ?? null;
+  return {
+    userId: row.id,
+    staffId: row.staffId,
+    name: row.name,
+    role: row.role,
+    roleName: row.roleName,
+    homeLocationId: at,
+    workLocationId: at,
+    locationChoices: choices.length > 1 ? choices : [],
   };
 }
 
 /** The signed-in user, or null. Memoised per request. Accepts the cookie, or `Authorization: Bearer` (the Chrome extension). */
 export const getSession = cache(async (): Promise<Session | null> => {
+  // The session belongs to one request (cookie or bearer token), so it can never be prerendered. Waiting for a
+  // real request here stops Next.js trying the Supabase call at build time.
+  await connection();
   const bearer = (await headers()).get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   const token = bearer || (await cookies()).get(ACCESS_COOKIE)?.value;
   if (!token) return null;
 
-  const { url, apikey } = authConfig();
-  let res: Response;
-  try {
-    res = await fetchAuth(`${url}/auth/v1/user`, {
-      headers: { apikey, Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    });
-  } catch (err) {
-    // Network down, DNS failure or timeout: we could not check, which is not the same as signed out.
-    logUnreachable("getSession: Supabase Auth request failed", err, `${url}/auth/v1/user`);
-    throw new ServiceUnavailableError();
-  }
-  if (res.status >= 500) throw new ServiceUnavailableError();
-  if (!res.ok) return null;
-  const user = (await res.json()) as { id?: string };
-  if (!user.id) return null;
+  const remembered = cachedSession(token);
+  if (remembered) return remembered;
 
-  return loadProfile(user.id);
+  // A session verified a few minutes ago, if there is one. It is only used when the check below cannot be made, and
+  // its existence shortens the attempts, because there is something to fall back on.
+  const fallback = staleSession(token);
+  const useFallback = (reason: string): Session | null => {
+    if (!fallback) return null;
+    console.warn(`[auth] getSession: ${reason}; using a session verified less than 5 minutes ago`);
+    return fallback;
+  };
+
+  const { url, apikey } = authConfig();
+  // Most tokens can be checked right here (see jwt.ts), which saves a round trip to Supabase Auth. When that cannot
+  // decide, Supabase Auth is asked as before.
+  let userId: string | undefined = (await verifyAccessTokenLocally(token, url, env().SUPABASE_JWT_SECRET))?.userId;
+  if (!userId) {
+    let res: Response;
+    try {
+      res = await fetchAuth(
+        `${url}/auth/v1/user`,
+        {
+          headers: { apikey, Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        },
+        fallback ? 1 : AUTH_ATTEMPTS,
+      );
+    } catch (err) {
+      // Network down, DNS failure or timeout: we could not check, which is not the same as signed out.
+      logUnreachable("getSession: Supabase Auth request failed", err, `${url}/auth/v1/user`);
+      const used = useFallback("Supabase Auth unreachable");
+      if (used) return used;
+      throw new ServiceUnavailableError();
+    }
+    if (res.status >= 500) {
+      const used = useFallback(`Supabase Auth answered ${res.status}`);
+      if (used) return used;
+      throw new ServiceUnavailableError();
+    }
+    if (!res.ok) {
+      // The token was rejected: signed out or expired. Never fall back on that, and forget what was remembered.
+      sessionCache.delete(token);
+      return null;
+    }
+    const user = (await res.json()) as { id?: string };
+    if (!user.id) return null;
+    userId = user.id;
+  }
+
+  let session: Session | null;
+  try {
+    session = await loadProfile(userId, Boolean(fallback));
+  } catch (err) {
+    if (err instanceof ServiceUnavailableError) {
+      const used = useFallback("the database is unreachable");
+      if (used) return used;
+    }
+    throw err;
+  }
+  if (session) rememberSession(token, session);
+  else sessionCache.delete(token);
+  return session;
 });
 
 /** Ends the session. Call from a server action. */
@@ -270,7 +489,9 @@ export async function signOut(): Promise<void> {
   const jar = await cookies();
   const token = jar.get(ACCESS_COOKIE)?.value;
   jar.delete(ACCESS_COOKIE);
+  jar.delete(REFRESH_COOKIE);
   if (!token) return;
+  sessionCache.delete(token);
   try {
     const { url, apikey } = authConfig();
     await fetch(`${url}/auth/v1/logout`, {
@@ -356,5 +577,12 @@ export async function requireSession(): Promise<Session> {
 export async function requirePermission(permission: Permission): Promise<Session> {
   const session = await requireSession();
   if (!can(session.role, permission)) redirect("/dashboard");
+  return session;
+}
+
+/** Like requirePermission, but holding any one of the permissions is enough (a read-only permission and the one that edits). */
+export async function requireAnyPermission(...permissions: Permission[]): Promise<Session> {
+  const session = await requireSession();
+  if (!permissions.some((p) => can(session.role, p))) redirect("/dashboard");
   return session;
 }

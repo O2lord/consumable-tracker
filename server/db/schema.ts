@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   boolean,
   customType,
   date,
@@ -8,8 +9,11 @@ import {
   jsonb,
   numeric,
   pgSchema,
+  primaryKey,
   text,
   timestamp,
+  unique,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 import {
@@ -60,7 +64,28 @@ const encryptedText = (name: string, context: string) =>
 export const ENC_CONTEXT = {
   linksMrn: "links.patient_hospital_no",
   importsMrn: "investigation_imports.patient_hospital_no",
+  // The registers (docs/registers.md). One context per column, so a value copied from one register table to the
+  // other is decrypted with its own context and encrypted again with the new one.
+  issueRegisterName: "issue_register_entries.patient_name",
+  issueRegisterPhone: "issue_register_entries.patient_phone",
+  collectionRegisterName: "collection_register_entries.patient_name",
+  collectionRegisterPhone: "collection_register_entries.patient_phone",
+  issueRegisterMrn: "issue_register_entries.patient_hospital_no",
+  collectionRegisterMrn: "collection_register_entries.patient_hospital_no",
 } as const;
+
+/**
+ * An amount of an item's own unit: numeric(18,6) in the database (so 0.1 litre is stored exactly), a plain JS number
+ * in the code. The driver hands numeric back as text, so it is parsed here; every value has at most 6 decimals, which
+ * a double holds exactly enough. Mirrors 20261128000500_decimal_quantities.sql. Loose pieces and pack counts are NOT
+ * this type: they stay whole-number `integer` columns.
+ */
+const quantity = (name: string) =>
+  customType<{ data: number; driverData: string }>({
+    dataType: () => "numeric(18, 6)",
+    toDriver: (value) => String(value),
+    fromDriver: (value) => Number(value),
+  })(name);
 
 const createdAt = timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 const updatedAt = timestamp("updated_at", { withTimezone: true }).notNull().defaultNow();
@@ -106,19 +131,47 @@ export const roles = consumables.table("roles", {
   updatedAt,
 });
 
+/** The photos on the sign-in page. The files are in the public Storage bucket "login-pictures" (Admin > Login pictures). */
+export const loginPictures = consumables.table("login_pictures", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  // The object's name inside the bucket.
+  storagePath: text("storage_path").notNull().unique(),
+  // The name the file had when it was uploaded.
+  fileName: text("file_name").notNull(),
+  active: boolean("active").notNull().default(true),
+  createdAt,
+  updatedAt,
+});
+
 export const users = consumables.table("users", {
   // Same id as auth.users.id (foreign key is defined in SQL).
   id: uuid("id").primaryKey(),
   staffId: text("staff_id").notNull().unique(),
   name: text("name").notNull(),
+  // The person's real email, for their first password and password reset links. Login does not use it (see
+  // lib/staff-id.ts). Null for accounts made before email was collected. Mirrors 20261205000100_staff_email_password_reset.sql.
+  email: text("email"),
   // The role's code (roles.code).
   role: text("role").notNull().references(() => roles.code),
   homeLocationId: uuid("home_location_id").references(() => locations.id),
   // Where a supervisor or admin is working right now, chosen in the app bar. Null means their home location.
   workLocationId: uuid("work_location_id").references(() => locations.id),
+  // The other locations someone who cannot work at any location may work at, besides home (they switch in the app bar).
+  // Ignored for a role that can work anywhere. Mirrors 20261209000200_user_extra_locations.sql.
+  extraLocationIds: uuid("extra_location_ids").array().notNull().default(sql`'{}'::uuid[]`),
   active: boolean("active").notNull().default(true),
   createdAt,
   updatedAt,
+});
+
+// The links sent by "Forgot password". Only a hash of the token is kept; a link works once, until expires_at.
+export const passwordResetTokens = consumables.table("password_reset_tokens", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  tokenHash: text("token_hash").notNull().unique(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  usedAt: timestamp("used_at", { withTimezone: true }),
+  createdAt,
 });
 
 export const itemTypes = consumables.table("item_types", {
@@ -132,7 +185,10 @@ export const itemTypes = consumables.table("item_types", {
   labelCode: text("label_code").unique(),
   containerType: text("container_type"),
   unitOfMeasure: text("unit_of_measure").notNull().default("each"),
-  reorderLevel: integer("reorder_level").notNull().default(0),
+  reorderLevel: quantity("reorder_level").notNull().default(0),
+  // The labs that use this item (locations of type LAB). Empty means every lab.
+  // Mirrors 20261128000300_multi_lab_catalog.sql.
+  labIds: uuid("lab_ids").array().notNull().default(sql`'{}'::uuid[]`),
   // Which location service roles this item may be sent to (C2). Null means anywhere.
   allowedServiceRoles: text("allowed_service_roles").array(),
   // Display only: the ledger counts in the stock unit and never converts (C3).
@@ -193,7 +249,7 @@ export const batches = consumables.table(
     lotNo: text("lot_no"),
     expiryDate: date("expiry_date"),
     supplier: text("supplier"),
-    quantity: integer("quantity").notNull(),
+    quantity: quantity("quantity").notNull(),
     source: batchSource("source").notNull().default("MANUAL"),
     // The delivery this batch arrived in. Null for batches received before deliveries existed.
     deliveryId: uuid("delivery_id").references(() => deliveries.id),
@@ -344,7 +400,7 @@ export const events = consumables.table(
     id: uuid("id").primaryKey(),
     unitId: uuid("unit_id").references(() => units.id),
     batchId: uuid("batch_id").references(() => batches.id),
-    quantity: integer("quantity").notNull().default(1),
+    quantity: quantity("quantity").notNull().default(1),
     // Loose pieces this event adds or removes (bulk batches only). Whole packs stay in `quantity`; a pure piece
     // movement has quantity 0. Mirrors 20261012000200_loose_pieces.sql.
     pieces: integer("pieces").notNull().default(0),
@@ -396,18 +452,18 @@ export const transferItems = consumables.table(
       .references(() => transfers.id),
     unitId: uuid("unit_id").references(() => units.id),
     batchId: uuid("batch_id").references(() => batches.id),
-    quantityDispatched: integer("quantity_dispatched").notNull().default(1),
+    quantityDispatched: quantity("quantity_dispatched").notNull().default(1),
     // True when every quantity on this row (dispatched, received, missing, found, written off) is in loose pieces
     // rather than the item's own unit.
     inPieces: boolean("in_pieces").notNull().default(false),
     // The scanned pack these pieces come from, when a pack label was scanned. Mirrors 20261015000500_transfer_item_pack.sql.
     packId: uuid("pack_id").references(() => packs.id),
-    quantityReceived: integer("quantity_received"),
+    quantityReceived: quantity("quantity_received"),
     receivedAt: timestamp("received_at", { withTimezone: true }),
     receivedBy: uuid("received_by").references(() => users.id),
-    quantityMissing: integer("quantity_missing").notNull().default(0),
-    quantityFound: integer("quantity_found").notNull().default(0),
-    quantityWrittenOff: integer("quantity_written_off").notNull().default(0),
+    quantityMissing: quantity("quantity_missing").notNull().default(0),
+    quantityFound: quantity("quantity_found").notNull().default(0),
+    quantityWrittenOff: quantity("quantity_written_off").notNull().default(0),
     resolution: text("resolution", { enum: ITEM_RESOLUTIONS }),
     resolvedBy: uuid("resolved_by").references(() => users.id),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
@@ -499,6 +555,8 @@ export const testCatalog = consumables.table("test_catalog", {
   code: text("code").notNull().unique(),
   name: text("name").notNull(),
   requiredContainerType: text("required_container_type"),
+  /** The labs that run this test (locations of type LAB). Empty means every lab. */
+  labIds: uuid("lab_ids").array().notNull().default(sql`'{}'::uuid[]`),
   /** Other containers that also satisfy the test (corrections C4). Empty means only the required one. */
   alternateContainerTypes: text("alternate_container_types").array().notNull().default(sql`'{}'::text[]`),
   /** True once the lab has confirmed this test's container and its alternates. Display only: it blocks nothing. */
@@ -524,7 +582,7 @@ export const testStandardItems = consumables.table(
     itemTypeId: uuid("item_type_id")
       .notNull()
       .references(() => itemTypes.id),
-    quantity: integer("quantity").notNull(),
+    quantity: quantity("quantity").notNull(),
     createdAt,
     updatedAt,
   },
@@ -548,7 +606,7 @@ export const links = consumables.table(
     batchId: uuid("batch_id")
       .notNull()
       .references(() => batches.id),
-    quantity: integer("quantity").notNull().default(1),
+    quantity: quantity("quantity").notNull().default(1),
     /** True when `quantity` is loose pieces of a pack item rather than the item's own unit (a per-test issue in pieces). */
     inPieces: boolean("in_pieces").notNull().default(false),
     referenceType: text("reference_type", { enum: REFERENCE_TYPES }).notNull(),
@@ -691,10 +749,10 @@ export const stockRequestLines = consumables.table(
       .references(() => itemTypes.id),
     // True when the quantities below (requested, approved, dispatched, received) are in loose pieces.
     inPieces: boolean("in_pieces").notNull().default(false),
-    quantityRequested: integer("quantity_requested").notNull(),
-    quantityApproved: integer("quantity_approved"),
-    quantityDispatched: integer("quantity_dispatched").notNull().default(0),
-    quantityReceived: integer("quantity_received").notNull().default(0),
+    quantityRequested: quantity("quantity_requested").notNull(),
+    quantityApproved: quantity("quantity_approved"),
+    quantityDispatched: quantity("quantity_dispatched").notNull().default(0),
+    quantityReceived: quantity("quantity_received").notNull().default(0),
     closedAt: timestamp("closed_at", { withTimezone: true }),
     closedBy: uuid("closed_by").references(() => users.id),
     closeReason: text("close_reason"),
@@ -718,8 +776,8 @@ export const parLevels = consumables.table(
     itemTypeId: uuid("item_type_id")
       .notNull()
       .references(() => itemTypes.id),
-    targetQuantity: integer("target_quantity").notNull(),
-    minimumQuantity: integer("minimum_quantity").notNull().default(0),
+    targetQuantity: quantity("target_quantity").notNull(),
+    minimumQuantity: quantity("minimum_quantity").notNull().default(0),
     createdAt,
     updatedAt,
   },
@@ -760,8 +818,8 @@ export const stockCountLines = consumables.table(
       .notNull()
       .references(() => batches.id),
     // Sealed packs. Null when the packs of this batch were not counted (only the loose pieces were).
-    countedQuantity: integer("counted_quantity"),
-    expectedQuantity: integer("expected_quantity").notNull(),
+    countedQuantity: quantity("counted_quantity"),
+    expectedQuantity: quantity("expected_quantity").notNull(),
     reasonCode: text("reason_code"),
     note: text("note"),
     adjustmentEventId: uuid("adjustment_event_id").references(() => events.id),
@@ -779,48 +837,19 @@ export const stockCountLines = consumables.table(
 );
 
 // --- Lab conversions ---------------------------------------------------------------
-// Mirrors 20261103000100_conversions.sql. A conversion takes stock off a location's shelf (CONVERTED_OUT) and puts a
-// different item on it (CONVERTED_IN, against a new batch). The ledger events are the only authority on quantity.
+// Mirrors 20261103000100_conversions.sql and 20261128000100_conversions_free_form.sql. A conversion takes stock off a
+// location's shelf (CONVERTED_OUT) and puts a different item on it (CONVERTED_IN, against a new batch). The ledger events
+// are the only authority on quantity. The lab types each conversion; nothing is defined in advance.
 
 /**
- * What an admin defines once: input item, output item, a fixed ratio and a shelf life. input_amount : output_amount is
- * counted in the measure each item has at the bench (loose pieces for a pack item or a reagent counted in tests,
- * otherwise the item's own unit), so 1 : 10 means 1 mL of concentrate makes 10 mL of the working solution.
+ * One conversion: who did it, where and when. The stock it moved, and which items, are in conversion_lines.
+ * `measureLabel` is the word shown beside the amounts ("mL"); display only.
  */
-export const conversionRecipes = consumables.table(
-  "conversion_recipes",
-  {
-    id: uuid("id").primaryKey().defaultRandom(),
-    code: text("code").notNull().unique(),
-    name: text("name").notNull(),
-    inputItemTypeId: uuid("input_item_type_id")
-      .notNull()
-      .references(() => itemTypes.id),
-    outputItemTypeId: uuid("output_item_type_id")
-      .notNull()
-      .references(() => itemTypes.id),
-    inputAmount: integer("input_amount").notNull(),
-    outputAmount: integer("output_amount").notNull(),
-    // The word shown beside the amounts ("mL"). Display only. Mirrors 20261103000200_conversion_recipe_measure.sql.
-    measureLabel: text("measure_label").notNull().default("pieces"),
-    // Days from the day of conversion until the output expires. Null means the output does not expire.
-    shelfLifeDays: integer("shelf_life_days"),
-    active: boolean("active").notNull().default(true),
-    createdAt,
-    updatedAt,
-  },
-  (t) => [index("conversion_recipes_input_idx").on(t.inputItemTypeId)],
-);
-
-/** One conversion: who did it, where, when and by which recipe. The stock it moved is in conversion_lines. */
 export const conversions = consumables.table(
   "conversions",
   {
     id: uuid("id").primaryKey().defaultRandom(),
     code: text("code").notNull().unique(),
-    recipeId: uuid("recipe_id")
-      .notNull()
-      .references(() => conversionRecipes.id),
     locationId: uuid("location_id")
       .notNull()
       .references(() => locations.id),
@@ -829,6 +858,7 @@ export const conversions = consumables.table(
       .references(() => users.id),
     convertedAt: timestamp("converted_at", { withTimezone: true }).notNull().defaultNow(),
     note: text("note"),
+    measureLabel: text("measure_label").notNull().default("pieces"),
     // Set together when the conversion is voided (20261103000300_conversion_void.sql). The stock is put back by new
     // ledger events; the conversion row stays so the history is complete.
     voidedAt: timestamp("voided_at", { withTimezone: true }),
@@ -836,7 +866,7 @@ export const conversions = consumables.table(
     voidReason: text("void_reason"),
     createdAt,
   },
-  (t) => [index("conversions_location_idx").on(t.locationId, t.convertedAt), index("conversions_recipe_idx").on(t.recipeId)],
+  (t) => [index("conversions_location_idx").on(t.locationId, t.convertedAt)],
 );
 
 /** The batches a conversion took (INPUT, one per batch drawn) and the batch it made (OUTPUT), each with its ledger event. */
@@ -855,8 +885,10 @@ export const conversionLines = consumables.table(
       .notNull()
       .references(() => batches.id),
     // In loose pieces when `inPieces`, otherwise in the item's own unit.
-    quantity: integer("quantity").notNull(),
+    quantity: quantity("quantity").notNull(),
     inPieces: boolean("in_pieces").notNull().default(false),
+    // The unit `quantity` was counted in when the line was made. Null on lines made before 20261128000400.
+    unit: text("unit"),
     // The CONVERTED_OUT (INPUT) or CONVERTED_IN (OUTPUT) event that moved the stock.
     eventId: uuid("event_id")
       .notNull()
@@ -869,4 +901,323 @@ export const conversionLines = consumables.table(
     createdAt,
   },
   (t) => [index("conversion_lines_conversion_idx").on(t.conversionId), index("conversion_lines_batch_idx").on(t.batchId)],
+);
+
+// --- Registers ---------------------------------------------------------------------
+// Mirrors 20261123000100_registers.sql and docs/registers.md. Each row is a snapshot copied at the moment of issue or
+// collection (not a join: the portal sync keeps only open investigations). Names are kept for good. Name and phone are
+// encrypted with their own context; there is no blind index. Date of birth is never stored, and none of this ever goes
+// into the `events` ledger.
+
+/** One row per bottle issued: the paper issue book. Written in the issue transaction. */
+export const issueRegisterEntries = consumables.table(
+  "issue_register_entries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    unitId: uuid("unit_id")
+      .notNull()
+      .references(() => units.id),
+    // The bottle's ISSUED event. Unique, so a replayed issue cannot write a second row.
+    issueEventId: uuid("issue_event_id")
+      .notNull()
+      .unique()
+      .references(() => events.id),
+    serial: text("serial").notNull(),
+    invoiceNumbers: text("invoice_numbers").array().notNull().default(sql`'{}'::text[]`),
+    tests: text("tests").array().notNull().default(sql`'{}'::text[]`),
+    // Each investigation on the bottle as its test code and IX number, "GXM IXS797". What the registers show; `tests`
+    // keeps the full names for search and for rows written before this column.
+    testRefs: text("test_refs").array().notNull().default(sql`'{}'::text[]`),
+    patientName: encryptedText("patient_name", ENC_CONTEXT.issueRegisterName).notNull(),
+    sex: text("sex").notNull(),
+    // Age at the time of issue, as text: "12 days", "8 months", "10 years".
+    ageText: text("age_text").notNull(),
+    // Kept so the collection row can copy it; not shown on the Issue register.
+    patientPhone: encryptedText("patient_phone", ENC_CONTEXT.issueRegisterPhone),
+    // The patient's hospital number (MRN), the heading of the details pop-up. Null for a row from before this column.
+    patientHospitalNo: encryptedText("patient_hospital_no", ENC_CONTEXT.issueRegisterMrn),
+    // Null when it is not known (a bottle issued on the web with no import).
+    patientContext: text("patient_context", { enum: PATIENT_TYPES }),
+    // "Male Medical Ward, Bed 1" while the patient is admitted; copied to the collection row.
+    patientLocation: text("patient_location"),
+    issuedBy: uuid("issued_by")
+      .notNull()
+      .references(() => users.id),
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => locations.id),
+    issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt,
+  },
+  (t) => [
+    index("issue_register_entries_issued_at_idx").on(t.issuedAt),
+    index("issue_register_entries_unit_idx").on(t.unitId, t.issuedAt),
+  ],
+);
+
+/**
+ * The last number handed out on each Lagos calendar day, for each department (location). Each lab keeps its own paper
+ * collection book, so each numbers its own codes. Taken with an atomic upsert in the return transaction.
+ */
+export const collectionDayCounters = consumables.table(
+  "collection_day_counters",
+  {
+    day: date("day").notNull(),
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => locations.id),
+    lastNo: integer("last_no").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.day, t.locationId] })],
+);
+
+/**
+ * One row per collected bottle (the Return step): the paper collection book. The day code (M1, TH14 ...) belongs to the
+ * collected bottle, not to each investigation, and is assigned by the server, never by a device. The patient columns are
+ * null when the bottle has no issue row (issued before go-live).
+ */
+export const collectionRegisterEntries = consumables.table(
+  "collection_register_entries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    unitId: uuid("unit_id")
+      .notNull()
+      .references(() => units.id),
+    // The bottle's RETURNED event. A re-collection after "Sample not adequate" is a new collection with a new code.
+    // Null on a row made by confirming a hand-off (specimen_handoffs): that row did not come from a return.
+    returnEventId: uuid("return_event_id")
+      .unique()
+      .references(() => events.id),
+    // The row this one was received from, when it was made by confirming a hand-off.
+    receivedFromEntryId: uuid("received_from_entry_id").references((): AnyPgColumn => collectionRegisterEntries.id),
+    serial: text("serial").notNull(),
+    // The Lagos calendar date, the number taken from collection_day_counters, and the text (the letter plus the number).
+    day: date("day").notNull(),
+    dayNo: integer("day_no").notNull(),
+    dayCode: text("day_code").notNull(),
+    // The department (lab) whose book this row is in: the location the bottle was returned at. The code is unique per
+    // day AND department, so two labs can both have TH14.
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => locations.id),
+    invoiceNumbers: text("invoice_numbers").array().notNull().default(sql`'{}'::text[]`),
+    tests: text("tests").array().notNull().default(sql`'{}'::text[]`),
+    testRefs: text("test_refs").array().notNull().default(sql`'{}'::text[]`),
+    patientName: encryptedText("patient_name", ENC_CONTEXT.collectionRegisterName),
+    sex: text("sex"),
+    ageText: text("age_text"),
+    patientPhone: encryptedText("patient_phone", ENC_CONTEXT.collectionRegisterPhone),
+    // Copied from the issue row.
+    patientHospitalNo: encryptedText("patient_hospital_no", ENC_CONTEXT.collectionRegisterMrn),
+    // Copied from the issue row, editable at collection (the patient may have moved).
+    patientLocation: text("patient_location"),
+    // Optional, blank at first. The portal sets the specimen type when the test is started, and the extension copies it
+    // here (setCollectionSpecimen). A collector can also type one.
+    specimen: text("specimen"),
+    collectedBy: uuid("collected_by")
+      .notNull()
+      .references(() => users.id),
+    collectedAt: timestamp("collected_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt,
+  },
+  (t) => [
+    // The safety net behind the counter: no two bottles in one department's book share a code on one day.
+    unique("collection_register_entries_day_location_no_key").on(t.day, t.locationId, t.dayNo),
+    index("collection_register_entries_location_idx").on(t.locationId, t.day),
+    index("collection_register_entries_collected_at_idx").on(t.collectedAt),
+    index("collection_register_entries_unit_idx").on(t.unitId),
+  ],
+);
+
+/**
+ * A collected bottle sent on to another location, and confirmed there (docs/handoffs.md). SENT waits for the
+ * destination; confirming makes the destination's own collection row (to_entry_id) with its own day code. The unit and
+ * the events ledger are untouched: this is a movement of the sample, and this table is its custody history.
+ * Mirrors 20261124000600_specimen_handoffs.sql (the checks and the partial unique index live in the migration).
+ */
+export const specimenHandoffs = consumables.table(
+  "specimen_handoffs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    unitId: uuid("unit_id")
+      .notNull()
+      .references(() => units.id),
+    fromEntryId: uuid("from_entry_id")
+      .notNull()
+      .references(() => collectionRegisterEntries.id),
+    fromLocationId: uuid("from_location_id")
+      .notNull()
+      .references(() => locations.id),
+    toLocationId: uuid("to_location_id")
+      .notNull()
+      .references(() => locations.id),
+    status: text("status", { enum: ["SENT", "CONFIRMED", "CANCELLED"] as const })
+      .notNull()
+      .default("SENT"),
+    note: text("note"),
+    sentBy: uuid("sent_by")
+      .notNull()
+      .references(() => users.id),
+    sentAt: timestamp("sent_at", { withTimezone: true }).notNull().defaultNow(),
+    confirmedBy: uuid("confirmed_by").references(() => users.id),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    toEntryId: uuid("to_entry_id").references(() => collectionRegisterEntries.id),
+    cancelledBy: uuid("cancelled_by").references(() => users.id),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+    /** Set when the bottle came back to the sender's row (20261128000800_handoff_returned.sql): the hand-off no longer counts as open. */
+    returnedAt: timestamp("returned_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("specimen_handoffs_open_key")
+      .on(t.fromEntryId)
+      .where(sql`${t.status} in ('SENT', 'CONFIRMED') and ${t.returnedAt} is null`),
+    index("specimen_handoffs_to_idx").on(t.toLocationId, t.status),
+    index("specimen_handoffs_from_idx").on(t.fromLocationId, t.status),
+    index("specimen_handoffs_unit_idx").on(t.unitId, t.sentAt),
+  ],
+);
+
+/**
+ * A sender asking for a bottle back after the other location already confirmed it (docs/handoffs.md). The holder
+ * answers: accepting sends the bottle back (return_handoff_id), declining keeps it. Mirrors
+ * 20261128000700_handoff_return_requests.sql (the checks and the partial unique index live in the migration).
+ */
+export const handoffReturnRequests = consumables.table(
+  "handoff_return_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    handoffId: uuid("handoff_id")
+      .notNull()
+      .references(() => specimenHandoffs.id),
+    unitId: uuid("unit_id")
+      .notNull()
+      .references(() => units.id),
+    requesterLocationId: uuid("requester_location_id")
+      .notNull()
+      .references(() => locations.id),
+    holderLocationId: uuid("holder_location_id")
+      .notNull()
+      .references(() => locations.id),
+    status: text("status", { enum: ["REQUESTED", "ACCEPTED", "DECLINED", "WITHDRAWN"] as const })
+      .notNull()
+      .default("REQUESTED"),
+    note: text("note"),
+    requestedBy: uuid("requested_by")
+      .notNull()
+      .references(() => users.id),
+    requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+    resolvedBy: uuid("resolved_by").references(() => users.id),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+    returnHandoffId: uuid("return_handoff_id").references(() => specimenHandoffs.id),
+  },
+  (t) => [
+    uniqueIndex("handoff_return_requests_open_key")
+      .on(t.handoffId)
+      .where(sql`${t.status} = 'REQUESTED'`),
+    index("handoff_return_requests_holder_idx").on(t.holderLocationId, t.status),
+    index("handoff_return_requests_requester_idx").on(t.requesterLocationId, t.status),
+    index("handoff_return_requests_unit_idx").on(t.unitId, t.requestedAt),
+  ],
+);
+
+/**
+ * One row per result line typed on a lab worksheet (docs/lab-worksheets.md): the paper result books. Which worksheets
+ * exist and what their analytes are lives in lib/worksheets.ts. No patient data is copied here: the row holds the IN
+ * and, when the bottle is in the collection register, a link to that row; initials are worked out when the day is read.
+ * A repeat or correction is a new row that supersedes the old one, never an overwrite.
+ */
+export const worksheetResults = consumables.table(
+  "worksheet_results",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    worksheetCode: text("worksheet_code").notNull(),
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => locations.id),
+    // The Lagos calendar date of entry.
+    day: date("day").notNull(),
+    // The IN. Null only for a control row.
+    invoiceNumber: text("invoice_number"),
+    // Null = "not in the collection register".
+    collectionEntryId: uuid("collection_entry_id").references(() => collectionRegisterEntries.id),
+    // Analyte code -> number as entered, blanks left out.
+    resultValues: jsonb("result_values").$type<Record<string, number>>().notNull(),
+    testType: text("test_type"),
+    reagentSerial: text("reagent_serial"),
+    session: text("session", { enum: ["ROUTINE", "CALL"] as const }).notNull().default("ROUTINE"),
+    // A title the person typed on the result ("Call", "Tuesday call"). Null = none. Rows are grouped by duty period from entered_at.
+    title: text("title"),
+    entryKind: text("entry_kind", { enum: ["PATIENT", "CONTROL"] as const }).notNull().default("PATIENT"),
+    // Which control a control row is: 1 = Q Control I, 2 = Q Control II. Null on a patient row.
+    controlNo: integer("control_no"),
+    // The worksheet's own running number for the day (shown as T1, TH14): 1 for the first result entered on this book
+    // today, and so on. A repeat keeps the number of the row it replaces. Null on a control row.
+    entryNo: integer("entry_no"),
+    // The row this one repeats or corrects. At most one row can supersede a given row (unique index).
+    supersedesId: uuid("supersedes_id").references((): AnyPgColumn => worksheetResults.id),
+    voidedAt: timestamp("voided_at", { withTimezone: true }),
+    voidedBy: uuid("voided_by").references(() => users.id),
+    voidReason: text("void_reason"),
+    enteredBy: uuid("entered_by")
+      .notNull()
+      .references(() => users.id),
+    enteredAt: timestamp("entered_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("worksheet_results_day_idx").on(t.worksheetCode, t.locationId, t.day),
+    index("worksheet_results_invoice_idx").on(t.invoiceNumber),
+    unique("worksheet_results_supersedes_key").on(t.supersedesId),
+    uniqueIndex("worksheet_results_entry_no_key")
+      .on(t.worksheetCode, t.locationId, t.day, t.entryNo)
+      .where(sql`${t.entryNo} is not null and ${t.supersedesId} is null`),
+  ],
+);
+
+/**
+ * A worksheet a person created on Lab > Worksheets, kept at one location. The books built into lib/worksheets.ts are not
+ * rows here; the page shows both together. `code` is what worksheet_results.worksheet_code stores: never changed once
+ * results exist.
+ */
+export const worksheetDefinitions = consumables.table(
+  "worksheet_definitions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    code: text("code").notNull().unique(),
+    name: text("name").notNull(),
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => locations.id),
+    // The columns, in order: { code, label }. The code is the key a value is stored under in worksheet_results.
+    analytes: jsonb("analytes").$type<{ code: string; label: string }[]>().notNull(),
+    // Q Control I and II rows at the top of each run.
+    hasControls: boolean("has_controls").notNull().default(false),
+    active: boolean("active").notNull().default(true),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdAt,
+    updatedAt,
+  },
+  (t) => [unique("worksheet_definitions_location_name_key").on(t.locationId, t.name)],
+);
+
+/**
+ * A title a result can be saved under at one location (Lab > Worksheets > Settings). With a window (minutes after midnight,
+ * Lagos time, which may run past midnight) it is a duty period; without one it is just a name, like "Call". Results keep
+ * the name as text in worksheet_results.title, so changing this list never changes old rows. No rows for a location means
+ * the default duty periods in lib/worksheets.ts apply.
+ */
+export const worksheetTitles = consumables.table(
+  "worksheet_titles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    locationId: uuid("location_id")
+      .notNull()
+      .references(() => locations.id),
+    name: text("name").notNull(),
+    startsAtMinute: integer("starts_at_minute"),
+    endsAtMinute: integer("ends_at_minute"),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdAt,
+  },
+  (t) => [index("worksheet_titles_location_idx").on(t.locationId, t.sortOrder)],
 );

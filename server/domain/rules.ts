@@ -8,6 +8,7 @@ import {
   WrongTransferError,
 } from "./errors";
 import { planPieceDispatch, type PieceDispatchPlan } from "../../lib/pack-size";
+import { formatQuantity, quantityProblem } from "../../lib/units";
 import { transition } from "./state-machine";
 import type { Actor, TransferStatus, UnitState } from "./types";
 
@@ -62,20 +63,23 @@ export function assertServiceRoleAllowed(
   );
 }
 
-/** Quantity must be a whole number, within what the location holds (after other drafts). */
+/**
+ * Quantity must be a whole number (or, for an item counted in a measured unit, `allowDecimals`: up to 6 decimals), within
+ * what the location holds (after other drafts).
+ */
 export function assertCanDispatchQuantity(args: {
   quantity: number;
   available: number;
   expiryDate: string | null;
   today: string;
+  allowDecimals?: boolean;
 }): void {
-  const { quantity, available, expiryDate, today } = args;
-  if (!Number.isInteger(quantity) || quantity <= 0) {
-    throw new ValidationError("Enter a whole number greater than zero");
-  }
+  const { quantity, available, expiryDate, today, allowDecimals } = args;
+  const problem = quantityProblem(quantity, allowDecimals);
+  if (problem) throw new ValidationError(problem);
   if (isExpired(expiryDate, today)) throw new ExpiredStockError("This batch has expired and cannot be dispatched");
   if (quantity > available) {
-    throw new ValidationError(`Only ${Math.max(available, 0)} of this batch is available at the dispatching location`);
+    throw new ValidationError(`Only ${formatQuantity(Math.max(available, 0))} of this batch is available at the dispatching location`);
   }
 }
 
@@ -106,11 +110,18 @@ export function assertUnitOnTransfer(unitTransferId: string | null, transferId: 
   }
 }
 
-/** Receiving happens at the destination, by someone who works there (supervisors and admins may cover any). */
-export function assertCanReceiveAt(actor: Pick<Actor, "role" | "homeLocationId">, toLocationId: string): void {
-  if (canWorkAtAnyLocation(actor.role)) return;
-  if (actor.homeLocationId !== toLocationId) {
-    throw new PermissionDeniedError("This transfer is for a different location than yours");
+/**
+ * Receiving happens at the destination, by someone who is working there. Supervisors and admins may work at any location,
+ * but only the one they have chosen in the app bar counts: sitting at the sending store does not let them receive.
+ */
+export function assertCanReceiveAt(actor: Pick<Actor, "role" | "homeLocationId" | "workLocationId">, toLocationId: string): void {
+  const at = actor.workLocationId ?? actor.homeLocationId;
+  if (at !== toLocationId) {
+    throw new PermissionDeniedError(
+      canWorkAtAnyLocation(actor.role)
+        ? "This transfer is for a different location than the one you are working at. Switch to the destination at the top of the page to receive it"
+        : "This transfer is for a different location than yours",
+    );
   }
 }
 
@@ -125,8 +136,9 @@ export function assertStatus(current: TransferStatus, allowed: readonly Transfer
  * Blind count rule: the counter has not been shown the expected figure. A count above what was
  * dispatched cannot be right, so it is bounced back for a recount (revealing only "too high").
  */
-export function assertCountPlausible(counted: number, dispatched: number): void {
-  if (!Number.isInteger(counted) || counted < 0) throw new ValidationError("Enter a whole number, zero or more");
+export function assertCountPlausible(counted: number, dispatched: number, allowDecimals = false): void {
+  const problem = quantityProblem(counted, allowDecimals, { allowZero: true });
+  if (problem) throw new ValidationError(problem);
   if (counted > dispatched) {
     throw new ValidationError("That count is higher than what was sent. Count again; ask a supervisor if it stays the same");
   }
@@ -187,13 +199,14 @@ export function statusAfterClose(outcome: Pick<ReceiptOutcome, "hasDiscrepancy">
 }
 
 /** A supervisor must give a reason, and cannot resolve more than is still outstanding. */
-export function assertCanResolve(args: { quantity: number; outstanding: number; note: string | undefined }): string {
-  const { quantity, outstanding, note } = args;
+export function assertCanResolve(args: { quantity: number; outstanding: number; note: string | undefined; allowDecimals?: boolean }): string {
+  const { quantity, outstanding, note, allowDecimals } = args;
   const text = note?.trim();
   if (!text || text.length < 3) throw new ValidationError("A reason is required to resolve a discrepancy");
-  if (!Number.isInteger(quantity) || quantity <= 0) throw new ValidationError("Enter a whole number greater than zero");
+  const problem = quantityProblem(quantity, allowDecimals);
+  if (problem) throw new ValidationError(problem);
   if (quantity > outstanding) {
-    throw new ValidationError(`Only ${outstanding} is still unresolved for this item`);
+    throw new ValidationError(`Only ${formatQuantity(outstanding)} is still unresolved for this item`);
   }
   return text;
 }
