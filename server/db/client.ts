@@ -12,7 +12,7 @@ const globalForDb = globalThis as unknown as {
 
 export function sql() {
   return (globalForDb.__pg ??= postgres(env().DATABASE_URL, {
-    // Required for Supabase's transaction pooler (port 6543); harmless on direct connections.
+    // Not needed for a direct Postgres connection, but harmless there and required if a transaction pooler (e.g. PgBouncer) is ever put in front.
     prepare: false,
     max: 10,
     // Fail in 10s instead of hanging when the database is unreachable.

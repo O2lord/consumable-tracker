@@ -13,7 +13,7 @@ export async function POST(request: Request) {
 
   const result = await refreshForToken(parsed.data.refreshToken);
   if (!result.ok) {
-    return NextResponse.json({ error: result.message }, { status: result.unavailable ? 503 : 401 });
+    return NextResponse.json({ error: result.message }, { status: result.reason === "unavailable" ? 503 : 401 });
   }
   const { accessToken, refreshToken, expiresIn, profile } = result.value;
   return NextResponse.json({ accessToken, refreshToken, expiresIn, user: await describeSession(profile) });

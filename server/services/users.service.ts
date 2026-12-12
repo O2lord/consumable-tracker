@@ -4,16 +4,16 @@ import { db } from "../db/client";
 import { dbErrorInfo, isUniqueViolation } from "../db/errors";
 import { locations, roles, users } from "../db/schema";
 import { NotFoundError, ValidationError } from "../domain/errors";
-import { createAuthUser, deleteAuthUser, setAuthPassword } from "../auth/supabase-admin";
+import { hashPassword } from "../auth/password";
 import { forgetSession } from "../auth/session";
+import { revokeUserSessions, setUserPassword } from "../auth/session-store";
 import { generateTemporaryPassword } from "../auth/temp-password";
 import { sendMail } from "../mail/mailer";
 import { welcomeMail } from "../mail/templates";
-import { staffIdToEmail } from "../../lib/staff-id";
 import type { UserCreateInput, UserUpdateInput } from "../../types/admin";
 import type { DbOrTx } from "../audit/events";
 
-// Staff accounts. Passwords live in Supabase Auth; the `users` row holds role and home location.
+// Staff accounts. The `users` row holds the password hash, role and home location.
 // The caller checks the manage_users permission and passes the acting admin's id.
 
 export async function listUsers(conn: DbOrTx = db()) {
@@ -117,17 +117,13 @@ export async function createUser(
   await assertEmailFree(conn, input.email);
 
   const temporaryPassword = generateTemporaryPassword();
-  const authId = await createAuthUser({
-    email: staffIdToEmail(input.staffId),
-    password: temporaryPassword,
-    staffId: input.staffId,
-  });
+  const passwordHash = await hashPassword(temporaryPassword);
   let user: typeof users.$inferSelect;
   try {
     const [row] = await conn
       .insert(users)
       .values({
-        id: authId,
+        passwordHash,
         staffId: input.staffId,
         name: input.name,
         email: input.email,
@@ -139,8 +135,6 @@ export async function createUser(
     if (!row) throw new Error("The account was not saved");
     user = row;
   } catch (err) {
-    // Do not leave a login behind without a tracker profile.
-    await deleteAuthUser(authId).catch(() => undefined);
     if (isUniqueViolation(err)) {
       throw new ValidationError(
         dbErrorInfo(err)?.constraint === "users_email_unique" ? EMAIL_TAKEN : `Staff ID ${input.staffId} already has an account`,
@@ -190,7 +184,7 @@ export async function updateUser(input: UserUpdateInput, actorId: string, conn: 
   return row;
 }
 
-/** Deactivating blocks login at once: every request re-checks `active`. History is kept. */
+/** Deactivating blocks login at once and signs the person out everywhere. History is kept. */
 export async function setUserActive(id: string, active: boolean, actorId: string, conn: DbOrTx = db()) {
   const [current] = await conn.select().from(users).where(eq(users.id, id));
   if (!current) throw new NotFoundError("User");
@@ -200,12 +194,17 @@ export async function setUserActive(id: string, active: boolean, actorId: string
       throw new ValidationError("This is the only active admin and cannot be deactivated");
     }
   }
-  await conn.update(users).set({ active }).where(eq(users.id, id));
+  await conn.transaction(async (tx) => {
+    await tx.update(users).set({ active }).where(eq(users.id, id));
+    // Re-enabling must not bring an old sign-in back to life, so they are revoked, not just ignored.
+    if (!active) await revokeUserSessions(id, tx);
+  });
   forgetSession(id);
 }
 
 export async function resetUserPassword(id: string, password: string, conn: DbOrTx = db()) {
   const [current] = await conn.select({ id: users.id }).from(users).where(eq(users.id, id));
   if (!current) throw new NotFoundError("User");
-  await setAuthPassword(id, password);
+  await setUserPassword(id, password, conn);
+  forgetSession(id);
 }

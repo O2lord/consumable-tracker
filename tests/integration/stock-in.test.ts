@@ -44,7 +44,6 @@ async function rejectionText(promise: Promise<unknown>): Promise<string> {
 async function fixtures(tx: Tx) {
   const tag = randomUUID().slice(0, 8);
   const userId = randomUUID();
-  await tx.execute(sql`insert into auth.users (id, email) values (${userId}, ${`t-${tag}@test.local`})`);
 
   const [store] = await tx
     .insert(locations)

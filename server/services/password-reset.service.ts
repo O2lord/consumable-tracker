@@ -4,7 +4,7 @@ import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { db } from "../db/client";
 import { passwordResetTokens, users } from "../db/schema";
 import { ValidationError } from "../domain/errors";
-import { setAuthPassword } from "../auth/supabase-admin";
+import { setUserPassword } from "../auth/session-store";
 import { forgetSession } from "../auth/session";
 import { passwordResetMail } from "../mail/templates";
 import type { Mail } from "../mail/mailer";
@@ -121,9 +121,10 @@ export async function resetPasswordWithToken(token: string, password: string, co
   if (claimed.length === 0) throw new ValidationError(INVALID_LINK);
 
   try {
-    await setAuthPassword(row.userId, password);
+    // Also signs the person out everywhere.
+    await setUserPassword(row.userId, password, conn);
   } catch (err) {
-    // The password was not changed (for example the auth service refused it), so give the link back to try again.
+    // The password was not changed, so give the link back to try again.
     await conn.update(passwordResetTokens).set({ usedAt: null }).where(eq(passwordResetTokens.id, row.id));
     throw err;
   }

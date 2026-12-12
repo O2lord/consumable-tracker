@@ -10,7 +10,7 @@
 //                                 compares. Without the secret it cannot be reversed or guessed (MRNs follow
 //                                 a simple pattern, so a plain hash would be easy to brute-force).
 //
-// The two secrets live in the app's environment (Netlify environment variables, marked secret), NEVER in the
+// The two secrets live in the app's environment (Dokploy environment variables, marked secret), NEVER in the
 // database. Whoever gets only the database sees scrambled values and fingerprints.
 //
 //   FIELD_ENCRYPTION_KEY   base64 of 32 random bytes

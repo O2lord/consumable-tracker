@@ -1,27 +1,15 @@
 -- Login pictures: the photos shown in the green hero panel of the sign-in page.
 --
---   * The image files live in a Supabase Storage bucket, "login-pictures". The bucket is public-read, so
---     the sign-in page (where nobody is signed in yet) can show them. Only the server writes to it, using
---     the service role key, so there are no storage policies for uploading.
+--   * The image files live in an S3-compatible bucket (MinIO), "login-pictures". The bucket is public-read, so
+--     the sign-in page (where nobody is signed in yet) can show them. The application or the compose file
+--     creates the bucket; it is not created here. Limits the app must enforce: 5 MB, image/jpeg, image/png,
+--     image/webp. Only the server writes to it.
 --   * consumables.login_pictures lists the pictures, with an on/off switch for each. The sign-in page
 --     picks one of the active pictures at random on every visit. With none active it shows the green gradient.
 --   * A new permission, manage_login_pictures, opens Admin > Login pictures. Only ADMIN holds it by default;
 --     tick it for other roles on Admin > Roles. ADMIN is locked, so its permissions come from the
 --     application code; it is updated here only so the stored row matches.
 -- The statement parts are safe to run again.
-
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values (
-  'login-pictures',
-  'login-pictures',
-  true,
-  5242880, -- 5 MB
-  array['image/jpeg', 'image/png', 'image/webp']
-)
-on conflict (id) do update
-  set public = excluded.public,
-      file_size_limit = excluded.file_size_limit,
-      allowed_mime_types = excluded.allowed_mime_types;
 
 create table if not exists consumables.login_pictures (
   id uuid primary key default gen_random_uuid(),

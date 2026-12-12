@@ -1,40 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isOutletPath, toStorePath } from "./lib/section";
+import { DEFAULT_REMEMBER_TTL_SECONDS, REMEMBER_COOKIE, SESSION_COOKIE, sessionCookieOptions } from "./lib/session-cookies";
 
 // Sends visitors with no session cookie to /login before anything renders.
-// This is only a fast, optimistic check: it does not prove the token is valid. Expired or revoked
-// tokens are still caught by requireSession() in the (app) layout and in each page.
+// This is only a fast, optimistic check: it does not prove the session is live. Expired or revoked sessions are still
+// caught by requireSession() in the (app) layout and in each page.
 //
-// "Keep me logged in": when the access cookie has expired but the person ticked the box at login, the
-// refresh cookie is traded here for a new access token (and a new refresh token, which Supabase rotates),
-// so the request carries on as if nothing happened. If the trade fails, they go to /login.
-const ACCESS_COOKIE = "ct-access";
-const REFRESH_COOKIE = "ct-refresh";
-const REMEMBER_DAYS = 30;
-
-type Refreshed = { access_token: string; refresh_token?: string; expires_in?: number };
-
-async function refresh(refreshToken: string): Promise<Refreshed | null> {
-  const url = process.env.SUPABASE_URL?.replace(/\/$/, "");
-  const apikey = process.env.SUPABASE_ANON_KEY;
-  if (!url || !apikey) return null;
-  try {
-    const res = await fetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", apikey },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as Refreshed;
-    return data.access_token ? data : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function proxy(request: NextRequest) {
+// "Keep me logged in": the browser's copy of the cookies is renewed on each page visit, so they do not run out while
+// the person keeps using the app. The server pushes its own expiry forward in getSession().
+export function proxy(request: NextRequest) {
   // The page address, passed on so the app layout can check the person's menu settings for it (see SessionGate).
   // x-search carries the query string, so the layout can send someone to the other section's address without losing it.
   const withPath = () => {
@@ -52,35 +26,16 @@ export async function proxy(request: NextRequest) {
     }
     return NextResponse.next({ request: { headers: withPath() } });
   };
-  if (request.cookies.has(ACCESS_COOKIE)) return pass();
 
-  const refreshToken = request.cookies.get(REFRESH_COOKIE)?.value;
-  const renewed = refreshToken ? await refresh(refreshToken) : null;
-  if (!renewed) {
-    const response = NextResponse.redirect(new URL("/login", request.url));
-    if (refreshToken) response.cookies.delete(REFRESH_COOKIE);
-    return response;
-  }
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+  if (!token) return NextResponse.redirect(new URL("/login", request.url));
 
-  // Let this request's pages see the new access token, then hand the browser the new cookies.
-  request.cookies.set(ACCESS_COOKIE, renewed.access_token);
   const response = pass();
-  const secure = process.env.NODE_ENV === "production";
-  response.cookies.set(ACCESS_COOKIE, renewed.access_token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure,
-    path: "/",
-    maxAge: renewed.expires_in ?? 3600,
-  });
-  if (renewed.refresh_token) {
-    response.cookies.set(REFRESH_COOKIE, renewed.refresh_token, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure,
-      path: "/",
-      maxAge: REMEMBER_DAYS * 24 * 60 * 60,
-    });
+  // Only on page reads: a POST may be the sign-out action, which is deleting these very cookies.
+  if (request.method === "GET" && request.cookies.has(REMEMBER_COOKIE)) {
+    const maxAge = Number(process.env.SESSION_REMEMBER_TTL_SECONDS) || DEFAULT_REMEMBER_TTL_SECONDS;
+    response.cookies.set(SESSION_COOKIE, token, sessionCookieOptions(maxAge));
+    response.cookies.set(REMEMBER_COOKIE, "1", sessionCookieOptions(maxAge));
   }
   return response;
 }

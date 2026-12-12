@@ -3,13 +3,18 @@ import { z } from "zod";
 // Pure (no server-only import) so it can be unit-tested. Use env() from ./env in app code.
 const schema = z.object({
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
-  SUPABASE_URL: z.string().optional(),
-  SUPABASE_ANON_KEY: z.string().optional(),
-  SUPABASE_SERVICE_ROLE_KEY: z.string().optional(),
-  // Only for projects that still sign tokens with the legacy HS256 secret (Project Settings > API > JWT Secret). Lets
-  // the server check a login token itself instead of asking Supabase Auth on every request. Projects with the newer
-  // asymmetric signing keys need nothing here: the public keys are fetched. Leave unset and nothing changes.
-  SUPABASE_JWT_SECRET: z.string().optional(),
+  // Object storage (MinIO) for the sign-in page's pictures. Without these, pictures cannot be uploaded or shown.
+  S3_ENDPOINT: z.string().url().optional(),
+  S3_ACCESS_KEY: z.string().optional(),
+  S3_SECRET_KEY: z.string().optional(),
+  S3_BUCKET: z.string().default("login-pictures"),
+  S3_REGION: z.string().default("us-east-1"),
+  // How long a sign-in lasts, in seconds. Browser without "Keep me logged in": 1 hour. With it: 30 days.
+  SESSION_TTL_SECONDS: z.coerce.number().int().positive().default(60 * 60),
+  SESSION_REMEMBER_TTL_SECONDS: z.coerce.number().int().positive().default(30 * 24 * 60 * 60),
+  // Chrome extension: a short access token, renewed with a longer refresh token.
+  EXT_ACCESS_TTL_SECONDS: z.coerce.number().int().positive().default(60 * 60),
+  EXT_REFRESH_TTL_SECONDS: z.coerce.number().int().positive().default(30 * 24 * 60 * 60),
   SESSION_SECRET: z.string().optional(),
   PRINTER_HOST: z.string().optional(),
   // A USB label printer's local queue name; labels go to it as TSPL. Takes priority over PRINTER_HOST when set.

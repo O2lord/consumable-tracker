@@ -29,44 +29,50 @@ It layers on top of the hospital's EMR (the UATH staff portal) instead of replac
 ## Tech stack
 
 - **App:** Next.js (App Router) + TypeScript, React, Tailwind CSS. Installable as a PWA (service worker and offline queue).
-- **Database:** Supabase Postgres. Tables live in their own `consumables` schema, which is not exposed through the Supabase API.
+- **Database:** PostgreSQL 17. Tables live in their own `consumables` schema.
 - **Data access:** Drizzle ORM over `postgres.js`, connected straight to Postgres.
-- **Auth:** Supabase Auth. Staff sign in with their staff ID, which is mapped to a synthetic email.
+- **Auth:** Our own. Staff sign in with their staff ID and a password (hashed with scrypt); sessions are stored in Postgres and sent as an httpOnly cookie.
+- **Storage:** MinIO (S3 API) for the login pictures. The app serves the pictures itself, so MinIO stays private.
 - **Validation:** Zod, shared between client and server.
 - **Barcodes and labels:** `bwip-js` (Code 128), `pdf-lib` for label and slip PDFs, ZPL for Zebra-class printers, `barcode-detector` with a ZXing WASM build for camera scanning.
 - **Export:** `exceljs` for spreadsheets.
 - **Tests:** Vitest (unit and integration), Playwright (e2e).
 
-**Why Drizzle and not the Supabase REST API?** The ledger needs real multi-statement transactions ("every state change writes exactly one event in the same transaction"), which the REST API cannot do. The Supabase CLI owns the migrations (`supabase/migrations/*.sql`); `server/db/schema.ts` mirrors the tables for typed queries and must be kept in sync with them.
+**Why Drizzle?** The ledger needs real multi-statement transactions ("every state change writes exactly one event in the same transaction"). The SQL files in `db/migrations/` are the source of truth, applied by `scripts/migrate.mjs`; `server/db/schema.ts` mirrors the tables for typed queries and must be kept in sync with them.
 
 ## Getting started
 
-Prerequisites: Node 22+ and Docker (for the local Supabase stack).
+Prerequisites: Node 22+ and Docker (for the local Postgres and MinIO).
 
 ```bash
 npm install                  # also copies the ZXing WASM file into public/vendor
 
-npm run db:start             # start local Postgres, Auth and Studio in Docker
-npm run db:reset             # apply all migrations
+docker compose -f docker-compose.local.yml up -d   # local Postgres (port 5433) and MinIO (ports 9000, 9001)
 
 cp .env.example .env.local   # then fill in the values (see below)
+export DATABASE_URL=postgresql://tracker:localdev@127.0.0.1:5433/tracker
+npm run db:migrate           # apply all migrations (a second run applies nothing)
+npm run db:seed              # optional: item catalog and lab test catalog
 npm run bootstrap-admin      # create the first ADMIN account (interactive)
 npm run dev
 ```
+
+The local passwords in `docker-compose.local.yml` are for local use only. Never reuse them on a server.
 
 Check it works: `http://localhost:3000/api/health` should report the database as reachable. Opening `/` redirects to `/dashboard`, and signed-out visitors are sent to `/login`.
 
 `bootstrap-admin` is the only seeded record. It refuses to run if an admin already exists. Everything else (locations, item types, staff, roles) is entered through the admin screens once that admin can sign in.
 
-### Hosted Supabase (dev project)
+### Running the tests
+
+The integration tests need the local Postgres and MinIO from the step above. In the same terminal:
 
 ```bash
-npx supabase login
-npx supabase link --project-ref <your-project-ref>
-npm run db:push
+export S3_ENDPOINT=http://127.0.0.1:9000 S3_ACCESS_KEY=localadmin S3_SECRET_KEY=localdevpassword
+npm test
 ```
 
-Put the project's connection string in `DATABASE_URL`. Use the pooled (transaction) string on port 6543 for a deployed app; the code sets `prepare: false`. Use separate Supabase projects for development and production.
+Never point `DATABASE_URL` at a database that holds real data when running tests.
 
 ### Seed and test data
 
@@ -79,8 +85,9 @@ See `.env.example` for the full, commented list. All are server-only; none may b
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres connection string (required) |
-| `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Supabase API and auth |
-| `SUPABASE_JWT_SECRET` | Optional. Lets the server verify login tokens itself on projects still using the legacy JWT secret |
+| `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | MinIO (S3) address and keys, for the login pictures |
+| `S3_BUCKET`, `S3_REGION` | Optional. Bucket name (default `login-pictures`) and region |
+| `SESSION_TTL_SECONDS`, `SESSION_REMEMBER_TTL_SECONDS`, `EXT_ACCESS_TTL_SECONDS`, `EXT_REFRESH_TTL_SECONDS` | Optional. Sign-in lifetimes for the browser, "Keep me logged in", and the extension |
 | `SESSION_SECRET` | Session and cookie signing |
 | `FIELD_ENCRYPTION_KEY`, `FIELD_INDEX_KEY` | Encryption of MRNs and of register names and phone numbers. Two different keys, each the base64 of 32 random bytes. **Required in production** |
 | `PRINTER_HOST` | ZPL label printer. Empty means the PDF fallback |
@@ -97,13 +104,12 @@ See `.env.example` for the full, commented list. All are server-only; none may b
 | `npm run dev` / `build` / `start` | Next.js |
 | `npm run lint` | ESLint |
 | `npm run typecheck` | `tsc --noEmit` |
-| `npm test` | Vitest, unit and integration (integration tests use the database in `.env.local`) |
+| `npm test` | Vitest, unit and integration (integration tests use `DATABASE_URL` and the `S3_*` settings, see above) |
 | `npm run test:watch` | Vitest in watch mode |
 | `npm run test:e2e` | Playwright (needs a running database) |
 | `npm run format` / `format:check` | Prettier |
-| `npm run db:start` / `db:stop` / `db:reset` | Local Supabase stack |
-| `npm run db:new <name>` | New SQL migration |
-| `npm run db:push` | Apply migrations to the linked hosted project |
+| `npm run db:migrate` | Apply the SQL files in `db/migrations/` to the database in `DATABASE_URL` |
+| `npm run db:seed` | Load the item and lab test catalogs (`scripts/seed.mjs`) |
 | `npm run bootstrap-admin` | Create the first ADMIN account |
 | `npm run print-test-labels` | Generate a sheet of sample labels for scanner and printer testing |
 | `npm run encrypt-existing` | One-off: encrypt patient fields that were stored before encryption existed |
@@ -127,13 +133,14 @@ server/
   domain/       Business rules and the state machine (pure, no I/O)
   services/     Use cases: validate, write events and update state in one transaction
   db/           Connection, Drizzle schema, typed queries
-  auth/         Sessions, JWT, role and menu permissions
+  auth/         Sessions, passwords, role and menu permissions
+  storage/      S3 (MinIO) client
   integrations/ ReferenceProvider (manual and CSV today, EMR later)
   security/     Field encryption
   audit/        The one place that appends to the events ledger
 offline/        IndexedDB queue and sync for scans
 extension/      Chrome (Manifest V3) side-panel extension for the staff portal
-supabase/       SQL migrations and config
+db/migrations/  SQL migrations (the source of truth for the schema)
 scripts/        Bootstrap, seed and maintenance scripts
 tests/          unit/, integration/, e2e/
 docs/           Feature notes and setup guides
@@ -172,9 +179,11 @@ docker run -p 3000:3000 --env-file .env.production consumables-tracker
 Before go-live:
 
 1. Set every variable from the table above on the host, with the encryption keys marked secret.
-2. Apply the migrations to the production Supabase project (`npm run db:push`) and run `npm run bootstrap-admin` once.
+2. Apply the migrations (`npm run db:migrate`, with `DATABASE_URL` set to the production database) and run `npm run bootstrap-admin` once.
 3. Back up `FIELD_ENCRYPTION_KEY` and `FIELD_INDEX_KEY` in at least two places separate from the database, and test that a real register row decrypts with the backup.
-4. Use the pooled connection string (port 6543) for `DATABASE_URL`.
+4. Keep Postgres and MinIO private (not reachable from the internet); only the app needs a public HTTPS address.
+
+The app is moving to Dokploy (from Netlify). The steps and progress are in [`dokploy-migration.md`](dokploy-migration.md).
 
 ## Documentation
 
@@ -182,6 +191,7 @@ Before go-live:
 |---|---|
 | [`architecture.md`](architecture.md) | What the system is and why: data model, state machine, flows, rules, roles, reports, EMR integration, extension, registers |
 | [`build.md`](build.md) | Phased build plan and progress tracker |
+| [`dokploy-migration.md`](dokploy-migration.md) | The move off Supabase and Netlify onto Postgres, MinIO and Dokploy: plan and progress |
 | [`corrections.md`](corrections.md) | Changes made after fitting the system to the hospital's consumables list |
 | [`docs/registers.md`](docs/registers.md) | The Issue and Collection registers: design, decisions and build log |
 | [`docs/handoffs.md`](docs/handoffs.md) | Hand-offs of specimens and bottles between staff |

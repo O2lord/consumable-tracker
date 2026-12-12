@@ -24,7 +24,7 @@ function useOnline(): boolean {
 }
 
 /**
- * True for the error the sign-in check raises when Supabase cannot be reached (ServiceUnavailableError). Next keeps
+ * True for the error the sign-in check raises when the database cannot be reached (ServiceUnavailableError). Next keeps
  * that error's message in development only: in production it replaces every server error's message with a generic one
  * and sends a reference code (the digest) instead, so there the browser's own online state is the other signal.
  */

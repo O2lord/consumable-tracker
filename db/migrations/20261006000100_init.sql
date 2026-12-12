@@ -1,6 +1,6 @@
 -- Phase 1 / M1: core tables.
--- Server-only access (Postgres role / service_role). RLS is enabled everywhere with no policies,
--- so anon and authenticated roles get nothing even if the schema were ever exposed.
+-- Server-only access (the application's Postgres role). RLS is enabled everywhere with no policies,
+-- so no other role gets anything even if the schema were ever exposed.
 
 -- ---------------------------------------------------------------------------
 -- Enums (stable vocabularies). Event types use a CHECK constraint instead,
@@ -42,11 +42,11 @@ create table consumables.locations (
 );
 
 -- ---------------------------------------------------------------------------
--- users: one row per staff member, keyed to Supabase Auth.
--- Passwords live in auth.users, so there is no password_hash column here.
+-- users: one row per staff member.
+-- There is no password_hash column yet; the auth phase adds it in its own migration.
 -- ---------------------------------------------------------------------------
 create table consumables.users (
-  id uuid primary key references auth.users (id) on delete restrict,
+  id uuid primary key default gen_random_uuid(),
   staff_id text not null unique,
   name text not null,
   role consumables.user_role not null,
@@ -185,7 +185,7 @@ create trigger void_reasons_updated_at before update on consumables.void_reasons
   for each row execute function consumables.set_updated_at();
 
 -- ---------------------------------------------------------------------------
--- RLS: on, no policies (deny by default for everything except the table owner / service role)
+-- RLS: on, no policies (deny by default for everything except the table owner)
 -- ---------------------------------------------------------------------------
 alter table consumables.locations enable row level security;
 alter table consumables.users enable row level security;

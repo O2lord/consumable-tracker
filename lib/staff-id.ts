@@ -1,22 +1,18 @@
-// Staff log in with their staff ID, but Supabase Auth identifies people by email.
-// We map each staff ID to a synthetic, never-delivered email address.
+// Staff log in with their staff ID. Letter case and punctuation do not matter: "uath.stf.001" signs in the same
+// account as "UATH/STF/001".
 
-export const STAFF_EMAIL_DOMAIN = "tracker.local";
-
-/** Canonical staff ID: trimmed and uppercased ("uath/stf/001 " becomes "UATH/STF/001"). */
+/** Canonical staff ID as stored: trimmed and uppercased ("uath/stf/001 " becomes "UATH/STF/001"). */
 export function normalizeStaffId(staffId: string): string {
   return staffId.trim().toUpperCase();
 }
 
 /**
- * Synthetic login email for a staff ID. Anything that is not a letter or digit becomes a dot,
- * so IDs such as "UATH/STF/001" produce a valid address ("uath.stf.001@tracker.local").
+ * What a staff ID is matched by at login: lower case, with every run of other characters as one dot. Empty when
+ * there is no letter or digit. The unique index users_staff_key_unique computes the same thing in SQL.
  */
-export function staffIdToEmail(staffId: string): string {
-  const local = normalizeStaffId(staffId)
+export function staffIdKey(staffId: string): string {
+  return normalizeStaffId(staffId)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ".")
     .replace(/^\.+|\.+$/g, "");
-  if (!local) throw new Error("Staff ID must contain at least one letter or digit");
-  return `${local}@${STAFF_EMAIL_DOMAIN}`;
 }

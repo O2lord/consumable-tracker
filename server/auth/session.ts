@@ -4,95 +4,80 @@ import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { eq, sql } from "drizzle-orm";
-import { env } from "../env";
 import { db, resetSql } from "../db/client";
 import { locations, roles, users } from "../db/schema";
 import type { UserRole } from "../domain/types";
-import { staffIdToEmail, normalizeStaffId } from "../../lib/staff-id";
 import { ADMIN_PERMISSIONS, can, canWorkAtAnyLocation, registerRole, type Permission } from "./permissions";
-import { verifyAccessTokenLocally } from "./jwt";
+import {
+  checkCredentials,
+  createSession,
+  findSession,
+  hashToken,
+  revokeSession,
+  rotateRefreshToken,
+  slideSession,
+  type CredentialCheck,
+  type SessionKind,
+} from "./session-store";
+import { REMEMBER_COOKIE, SESSION_COOKIE, sessionCookieOptions } from "../../lib/session-cookies";
 
-// Session handling on top of Supabase Auth (GoTrue), using its REST API directly.
-// Staff log in with their staff ID; it maps to a synthetic email (lib/staff-id.ts).
-// The access token lives in an httpOnly cookie and is checked with Supabase on each request,
-// then matched to the tracker's own `users` row for role and active status.
+// Login and sessions. Staff sign in with their staff ID and password (server/auth/session-store.ts). The browser
+// holds a random token in an httpOnly cookie, the Chrome extension sends one as `Authorization: Bearer`, and both
+// are looked up in the sessions table, then matched to the person's `users` row for role and active status.
 //
-// Limitation: there is no silent token refresh yet. When the access token expires
-// (Supabase default: 1 hour, see Project Settings > JWT), staff log in again.
-
-const ACCESS_COOKIE = "ct-access";
-// Only set when the person ticks "Keep me logged in". proxy.ts trades it for a new access token when the
-// access cookie has expired, so the person stays signed in for REMEMBER_DAYS without typing the password.
-const REFRESH_COOKIE = "ct-refresh";
-const REMEMBER_DAYS = 30;
+// How long they last (see server/env-schema.ts):
+//   * web, without "Keep me logged in": 1 hour from signing in;
+//   * web, with it: 30 days, pushed forward while in use;
+//   * extension: a 1 hour access token, renewed with a refresh token that is replaced each time it is used.
 
 /**
- * How long to wait for each Supabase Auth attempt, and how many attempts to make. A connection that stalls while
- * opening is abandoned early and retried on a fresh one, which rides out a flaky network far better than waiting
- * out one long attempt. A real outage still fails after about AUTH_ATTEMPTS * AUTH_ATTEMPT_TIMEOUT_MS.
- */
-const AUTH_ATTEMPT_TIMEOUT_MS = 6000;
-const AUTH_ATTEMPTS = 3;
-
-/**
- * Short-lived memory of sessions that were just verified, keyed by access token. Without it every request pays two
- * round trips to Ireland (Supabase Auth, then the profile query) before it does any work. With it, a person who is
- * clicking or scanning pays them at most once per SESSION_CACHE_TTL_MS.
+ * Short-lived memory of sessions that were just verified, keyed by the token's hash. Without it every request pays
+ * two queries before it does any work.
  *
- * Trade-off: for up to that long, a deactivated account, an edited role or a changed work location is not noticed
- * by this server process. Signing out clears the entry at once, and so does `forgetSession` (call it after an
- * admin changes a user or role if the change must apply immediately). The token is held in memory only.
+ * Trade-off: for up to SESSION_CACHE_TTL_MS, an edited role or a changed work location is not noticed by this server
+ * process. Signing out clears the entry at once, and so does `forgetSession`, which disabling an account and
+ * resetting a password call.
  */
 const SESSION_CACHE_TTL_MS = 30_000;
 const SESSION_CACHE_MAX = 500;
 
 /**
- * Outage fallback. When Supabase Auth or the database cannot be reached, a session that was verified within this
- * long is trusted instead of failing the page, so a flaky network does not lock staff out mid-shift. It is only
- * used when the check itself cannot be made: while the servers answer, every session older than
- * SESSION_CACHE_TTL_MS is verified afresh as before. The cost is that during an outage a deactivated account or an
- * edited role is not noticed for up to this long. The access token's own expiry is still honoured.
+ * Outage fallback. When the database cannot be reached, a session that was verified within this long is trusted
+ * instead of failing the page, so a flaky network does not lock staff out mid-shift. It is only used when the check
+ * itself cannot be made. The session's own expiry is still honoured.
  */
 const SESSION_STALE_GRACE_MS = 5 * 60_000;
 
-type CachedSession = { session: Session; expires: number; verifiedAt: number };
+type CachedSession = { session: Session; expires: number; verifiedAt: number; tokenExpiresAt: number };
 // Kept on globalThis so a hot reload in development does not empty it.
 const globalCache = globalThis as typeof globalThis & { __ctSessionCache?: Map<string, CachedSession> };
 const sessionCache = (globalCache.__ctSessionCache ??= new Map<string, CachedSession>());
 
-function cachedSession(token: string): Session | null {
-  const hit = sessionCache.get(token);
+function cachedSession(key: string): Session | null {
+  const hit = sessionCache.get(key);
   if (!hit) return null;
-  if (hit.expires > Date.now()) return hit.session;
+  if (hit.expires > Date.now() && hit.tokenExpiresAt > Date.now()) return hit.session;
   // Past the fresh window but kept for the outage fallback, until the grace period ends too.
-  if (Date.now() - hit.verifiedAt > SESSION_STALE_GRACE_MS) sessionCache.delete(token);
+  if (Date.now() - hit.verifiedAt > SESSION_STALE_GRACE_MS) sessionCache.delete(key);
   return null;
 }
 
-/** True when the access token's `exp` has passed, or it cannot be read. Not a verification, only a sanity check. */
-function tokenExpired(token: string): boolean {
-  try {
-    const payload = token.split(".")[1];
-    if (!payload) return true;
-    const { exp } = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { exp?: number };
-    return typeof exp === "number" && exp * 1000 <= Date.now();
-  } catch {
-    return true;
-  }
-}
-
-/** A session verified within the grace period, for use only when Supabase cannot be reached. */
-function staleSession(token: string): Session | null {
-  const hit = sessionCache.get(token);
+/** A session verified within the grace period, for use only when the database cannot be reached. */
+function staleSession(key: string): Session | null {
+  const hit = sessionCache.get(key);
   if (!hit) return null;
-  if (Date.now() - hit.verifiedAt > SESSION_STALE_GRACE_MS || tokenExpired(token)) {
-    sessionCache.delete(token);
+  if (Date.now() - hit.verifiedAt > SESSION_STALE_GRACE_MS || hit.tokenExpiresAt <= Date.now()) {
+    sessionCache.delete(key);
     return null;
   }
   return hit.session;
 }
 
-function rememberSession(token: string, session: Session) {
+function cacheKey(from: "cookie" | "bearer", token: string): string {
+  return `${from}:${hashToken(token)}`;
+}
+
+function rememberSession(key: string, session: Session, tokenExpiresAt: number) {
   if (sessionCache.size >= SESSION_CACHE_MAX) {
     const now = Date.now();
     for (const [key, value] of sessionCache) if (now - value.verifiedAt > SESSION_STALE_GRACE_MS) sessionCache.delete(key);
@@ -103,7 +88,7 @@ function rememberSession(token: string, session: Session) {
     }
   }
   const now = Date.now();
-  sessionCache.set(token, { session, expires: now + SESSION_CACHE_TTL_MS, verifiedAt: now });
+  sessionCache.set(key, { session, expires: now + SESSION_CACHE_TTL_MS, verifiedAt: now, tokenExpiresAt });
 }
 
 /** Drops every remembered session, so the next request of each person is checked afresh. */
@@ -117,8 +102,8 @@ export function forgetSession(userId?: string) {
 
 /**
  * Patches what is remembered for a person after they switch work location, instead of forgetting it. The new location
- * is already checked and saved, so the next request can use it without asking Supabase Auth and the database for the
- * same session again (two trips to Ireland). Freshness windows are left as they were.
+ * is already checked and saved, so the next request can use it without asking the database for the same session
+ * again. Freshness windows are left as they were.
  */
 export function updateCachedWorkLocation(userId: string, workLocationId: string) {
   for (const [key, value] of sessionCache) {
@@ -131,32 +116,14 @@ export function updateCachedWorkLocation(userId: string, workLocationId: string)
   }
 }
 
-/** fetch with a per-attempt timeout and retries on network errors (not on HTTP error responses). */
-async function fetchAuth(input: string, init: Omit<RequestInit, "signal">, attempts = AUTH_ATTEMPTS): Promise<Response> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      return await fetch(input, { ...init, signal: AbortSignal.timeout(AUTH_ATTEMPT_TIMEOUT_MS) });
-    } catch (err) {
-      // Next.js rejects fetches that are still running when a prerender ends. That is not a network fault, so
-      // retrying is pointless and only floods the log. getSession waits for a real request (connection()) before
-      // it gets here, so this should not happen; if it does, fail at once instead of retrying.
-      if (err instanceof Error && err.message.includes("prerender")) throw err;
-      lastErr = err;
-      if (attempt < attempts) console.warn(`[auth] attempt ${attempt}/${attempts} failed, retrying`);
-    }
-  }
-  throw lastErr;
-}
-
 /**
  * The user only ever sees a generic message, so log the real reason (ECONNREFUSED, ENOTFOUND, ETIMEDOUT,
- * a TimeoutError from AbortSignal, a bad DB connection string...) on the server where it can be diagnosed.
- * Node's fetch hides the useful code in `err.cause`.
+ * a timeout, a bad DB connection string...) on the server where it can be diagnosed.
+ * The useful code is often in `err.cause`.
  */
-function logUnreachable(context: string, err: unknown, target?: string) {
+function logUnreachable(context: string, err: unknown) {
   const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
-  console.error(`[auth] ${context}${target ? ` (${target})` : ""}`, {
+  console.error(`[auth] ${context}`, {
     name: err instanceof Error ? err.name : typeof err,
     message: err instanceof Error ? err.message : String(err),
     code: (err as { code?: string } | null)?.code,
@@ -164,7 +131,7 @@ function logUnreachable(context: string, err: unknown, target?: string) {
   });
 }
 
-/** Thrown when Supabase Auth or the database cannot be reached. Not the same as "not signed in". */
+/** Thrown when the database cannot be reached. Not the same as "not signed in". */
 export class ServiceUnavailableError extends Error {
   constructor(message = "Cannot reach the server. Check your connection and try again.") {
     super(message);
@@ -201,92 +168,55 @@ export interface Session {
   locationChoices: string[];
 }
 
-function authConfig() {
-  const { SUPABASE_URL, SUPABASE_ANON_KEY } = env();
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    throw new Error("SUPABASE_URL and SUPABASE_ANON_KEY must be set to use login.");
-  }
-  return { url: SUPABASE_URL.replace(/\/$/, ""), apikey: SUPABASE_ANON_KEY };
-}
-
 export type SignInResult = { ok: true; role: string } | { ok: false; message: string };
 
-const BAD_CREDENTIALS: SignInResult = { ok: false, message: "Staff ID or password is incorrect." };
-const BAD_CREDENTIALS_MESSAGE = "Staff ID or password is incorrect.";
+const CREDENTIAL_MESSAGES: Record<Exclude<CredentialCheck["status"], "ok">, string> = {
+  bad: "Staff ID or password is incorrect.",
+  inactive: "This account is not active in the tracker.",
+  limited: "Too many attempts for this staff ID. Wait 15 minutes, or use Forgot password.",
+};
+const UNAVAILABLE_MESSAGE = "Cannot reach the server. Check your connection and try again.";
 
-/** Verifies the staff ID and password with Supabase Auth and starts a session. Call from a server action. */
-export async function signIn(staffIdInput: string, password: string, remember = false): Promise<SignInResult> {
-  const staffId = normalizeStaffId(staffIdInput);
-  if (!staffId || !password) return BAD_CREDENTIALS;
-
-  let email: string;
+/** Checks the password and loads the person. Database trouble comes back as "unavailable", not as an error. */
+async function authenticate(
+  staffIdInput: string,
+  password: string,
+): Promise<{ ok: true; profile: Session } | { ok: false; message: string; reason: "refused" | "limited" | "unavailable" }> {
   try {
-    email = staffIdToEmail(staffId);
-  } catch {
-    return BAD_CREDENTIALS;
-  }
-
-  const { url, apikey } = authConfig();
-  const UNAVAILABLE: SignInResult = { ok: false, message: "Cannot reach the server. Check your connection and try again." };
-  let res: Response;
-  const startedAt = Date.now();
-  try {
-    res = await fetchAuth(`${url}/auth/v1/token?grant_type=password`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", apikey },
-      body: JSON.stringify({ email, password }),
-      cache: "no-store",
-    });
-    console.info(`[auth] signIn: Supabase responded ${res.status} in ${Date.now() - startedAt}ms`);
+    const check = await checkCredentials(staffIdInput, password);
+    if (check.status !== "ok") {
+      const reason = check.status === "limited" ? "limited" : "refused";
+      return { ok: false, message: CREDENTIAL_MESSAGES[check.status], reason };
+    }
+    const profile = await loadProfile(check.userId);
+    if (!profile) return { ok: false, message: CREDENTIAL_MESSAGES.inactive, reason: "refused" };
+    return { ok: true, profile };
   } catch (err) {
-    logUnreachable(`signIn: Supabase Auth request failed after ${Date.now() - startedAt}ms`, err, `${url}/auth/v1/token`);
-    return UNAVAILABLE;
+    logUnreachable("sign-in failed", err);
+    return { ok: false, message: UNAVAILABLE_MESSAGE, reason: "unavailable" };
   }
-  if (!res.ok) {
-    if (res.status >= 500) return { ok: false, message: "Login is unavailable right now. Try again shortly." };
-    return BAD_CREDENTIALS;
-  }
-  const body = (await res.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    user?: { id?: string };
-  };
-  if (!body.access_token || !body.user?.id) return BAD_CREDENTIALS;
-
-  // A valid Supabase login is not enough: the person needs an active tracker account.
-  let profile: Session | null;
-  try {
-    profile = await loadProfile(body.user.id);
-  } catch (e) {
-    if (e instanceof ServiceUnavailableError) return UNAVAILABLE;
-    throw e;
-  }
-  if (!profile) return { ok: false, message: "This account is not active in the tracker." };
-
-  const jar = await cookies();
-  jar.set(ACCESS_COOKIE, body.access_token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    path: "/",
-    maxAge: body.expires_in ?? 3600,
-  });
-  if (remember && body.refresh_token) {
-    jar.set(REFRESH_COOKIE, body.refresh_token, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      path: "/",
-      maxAge: REMEMBER_DAYS * 24 * 60 * 60,
-    });
-  } else {
-    jar.delete(REFRESH_COOKIE);
-  }
-  return { ok: true, role: profile.role };
 }
 
-/** How long one profile query may take before the connection is treated as dead. */
+/** Verifies the staff ID and password and starts a session. Call from a server action. */
+export async function signIn(staffIdInput: string, password: string, remember = false): Promise<SignInResult> {
+  const result = await authenticate(staffIdInput, password);
+  if (!result.ok) return { ok: false, message: result.message };
+
+  let started: Awaited<ReturnType<typeof createSession>>;
+  try {
+    started = await createSession(result.profile.userId, remember ? "WEB_REMEMBER" : "WEB");
+  } catch (err) {
+    logUnreachable("sign-in: could not save the session", err);
+    return { ok: false, message: UNAVAILABLE_MESSAGE };
+  }
+  const jar = await cookies();
+  jar.set(SESSION_COOKIE, started.token, sessionCookieOptions(started.expiresIn));
+  if (remember) jar.set(REMEMBER_COOKIE, "1", sessionCookieOptions(started.expiresIn));
+  else jar.delete(REMEMBER_COOKIE);
+  return { ok: true, role: result.profile.role };
+}
+
+/** How long one sign-in query may take before the connection is treated as dead. */
 const PROFILE_QUERY_TIMEOUT_MS = 8000;
 /** The single attempt made when a recently verified session is available as a fallback. */
 const PROFILE_QUICK_TIMEOUT_MS = 4000;
@@ -309,36 +239,30 @@ function withTimeout<T>(work: PromiseLike<T>, ms: number): Promise<T> {
 }
 
 /**
- * Runs the profile query with a time limit. If it stalls or fails (usually a socket the network dropped while
- * idle), the pool is reset and the query is tried once more on a fresh connection.
+ * Runs a query with a time limit. If it stalls or fails (usually a socket the network dropped while idle), the pool
+ * is reset and the query is tried once more on a fresh connection. Throws ServiceUnavailableError if that fails too.
  */
-async function queryProfileResilient(userId: string, quick = false) {
+async function resilient<T>(context: string, query: () => PromiseLike<T>, quick = false): Promise<T> {
   // `quick` is for a caller that has a recently verified session to fall back on: one shorter attempt, then fail,
   // instead of waiting out two long ones. The pool is still reset so the next request starts on a fresh connection.
   const timeoutMs = quick ? PROFILE_QUICK_TIMEOUT_MS : PROFILE_QUERY_TIMEOUT_MS;
   try {
-    return await withTimeout(queryProfile(userId), timeoutMs);
+    return await withTimeout(query(), timeoutMs);
   } catch (err) {
-    if (quick) {
-      logUnreachable("loadProfile: quick attempt failed", err);
-      await resetSql();
-      throw err;
-    }
-    logUnreachable("loadProfile: first attempt failed, retrying on a fresh connection", err);
+    logUnreachable(`${context}: first attempt failed`, err);
     await resetSql();
-    return await withTimeout(queryProfile(userId), timeoutMs);
+    if (quick) throw new ServiceUnavailableError();
+  }
+  try {
+    return await withTimeout(query(), timeoutMs);
+  } catch (err) {
+    logUnreachable(`${context}: database query failed`, err);
+    throw new ServiceUnavailableError();
   }
 }
 
 async function loadProfile(userId: string, quick = false): Promise<Session | null> {
-  let rows;
-  try {
-    rows = await queryProfileResilient(userId, quick);
-  } catch (err) {
-    logUnreachable("loadProfile: database query failed", err);
-    throw new ServiceUnavailableError();
-  }
-  const [row] = rows;
+  const [row] = await resilient("loadProfile", () => queryProfile(userId), quick);
   if (!row || !row.active) return null;
   return toSession(row);
 }
@@ -414,156 +338,107 @@ function toRestrictedSession(row: Awaited<ReturnType<typeof queryProfile>>[numbe
 /** The signed-in user, or null. Memoised per request. Accepts the cookie, or `Authorization: Bearer` (the Chrome extension). */
 export const getSession = cache(async (): Promise<Session | null> => {
   // The session belongs to one request (cookie or bearer token), so it can never be prerendered. Waiting for a
-  // real request here stops Next.js trying the Supabase call at build time.
+  // real request here stops Next.js querying the database at build time.
   await connection();
   const bearer = (await headers()).get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
-  const token = bearer || (await cookies()).get(ACCESS_COOKIE)?.value;
+  const token = bearer || (await cookies()).get(SESSION_COOKIE)?.value;
   if (!token) return null;
 
-  const remembered = cachedSession(token);
+  // An extension token only works as a bearer token, and a browser's only as a cookie.
+  const kinds: SessionKind[] = bearer ? ["EXT_ACCESS"] : ["WEB", "WEB_REMEMBER"];
+  const key = cacheKey(bearer ? "bearer" : "cookie", token);
+
+  const remembered = cachedSession(key);
   if (remembered) return remembered;
 
   // A session verified a few minutes ago, if there is one. It is only used when the check below cannot be made, and
   // its existence shortens the attempts, because there is something to fall back on.
-  const fallback = staleSession(token);
-  const useFallback = (reason: string): Session | null => {
-    if (!fallback) return null;
-    console.warn(`[auth] getSession: ${reason}; using a session verified less than 5 minutes ago`);
-    return fallback;
-  };
+  const fallback = staleSession(key);
+  const quick = Boolean(fallback);
 
-  const { url, apikey } = authConfig();
-  // Most tokens can be checked right here (see jwt.ts), which saves a round trip to Supabase Auth. When that cannot
-  // decide, Supabase Auth is asked as before.
-  let userId: string | undefined = (await verifyAccessTokenLocally(token, url, env().SUPABASE_JWT_SECRET))?.userId;
-  if (!userId) {
-    let res: Response;
-    try {
-      res = await fetchAuth(
-        `${url}/auth/v1/user`,
-        {
-          headers: { apikey, Authorization: `Bearer ${token}` },
-          cache: "no-store",
-        },
-        fallback ? 1 : AUTH_ATTEMPTS,
-      );
-    } catch (err) {
-      // Network down, DNS failure or timeout: we could not check, which is not the same as signed out.
-      logUnreachable("getSession: Supabase Auth request failed", err, `${url}/auth/v1/user`);
-      const used = useFallback("Supabase Auth unreachable");
-      if (used) return used;
-      throw new ServiceUnavailableError();
-    }
-    if (res.status >= 500) {
-      const used = useFallback(`Supabase Auth answered ${res.status}`);
-      if (used) return used;
-      throw new ServiceUnavailableError();
-    }
-    if (!res.ok) {
-      // The token was rejected: signed out or expired. Never fall back on that, and forget what was remembered.
-      sessionCache.delete(token);
+  try {
+    const found = await resilient("getSession", () => findSession(token, kinds), quick);
+    // Signed out, expired or revoked. Never fall back on that, and forget what was remembered.
+    const session = found ? await loadProfile(found.userId, quick) : null;
+    if (!found || !session) {
+      sessionCache.delete(key);
       return null;
     }
-    const user = (await res.json()) as { id?: string };
-    if (!user.id) return null;
-    userId = user.id;
-  }
-
-  let session: Session | null;
-  try {
-    session = await loadProfile(userId, Boolean(fallback));
+    let expiresAt = found.expiresAt;
+    if (found.kind === "WEB_REMEMBER") {
+      // Best effort: failing to push the expiry forward must not fail the request.
+      expiresAt = await slideSession(found).catch(() => found.expiresAt);
+    }
+    rememberSession(key, session, expiresAt.getTime());
+    return session;
   } catch (err) {
-    if (err instanceof ServiceUnavailableError) {
-      const used = useFallback("the database is unreachable");
-      if (used) return used;
+    if (err instanceof ServiceUnavailableError && fallback) {
+      console.warn("[auth] getSession: the database is unreachable; using a session verified less than 5 minutes ago");
+      return fallback;
     }
     throw err;
   }
-  if (session) rememberSession(token, session);
-  else sessionCache.delete(token);
-  return session;
 });
 
 /** Ends the session. Call from a server action. */
 export async function signOut(): Promise<void> {
   const jar = await cookies();
-  const token = jar.get(ACCESS_COOKIE)?.value;
-  jar.delete(ACCESS_COOKIE);
-  jar.delete(REFRESH_COOKIE);
+  const token = jar.get(SESSION_COOKIE)?.value;
+  jar.delete(SESSION_COOKIE);
+  jar.delete(REMEMBER_COOKIE);
   if (!token) return;
-  sessionCache.delete(token);
+  sessionCache.delete(cacheKey("cookie", token));
   try {
-    const { url, apikey } = authConfig();
-    await fetch(`${url}/auth/v1/logout`, {
-      method: "POST",
-      headers: { apikey, Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    });
-  } catch {
-    // The cookie is already gone; revoking the token server-side is best effort.
+    await revokeSession(token);
+  } catch (err) {
+    // The cookie is already gone; revoking it in the database is best effort.
+    logUnreachable("signOut: could not revoke the session", err);
   }
 }
 
 export interface TokenSignIn {
   accessToken: string;
-  refreshToken: string | null;
+  refreshToken: string;
   expiresIn: number;
   profile: Session;
 }
 
-async function tokenGrant(
-  grant: "password" | "refresh_token",
-  body: Record<string, string>,
-): Promise<{ ok: true; value: TokenSignIn } | { ok: false; message: string; unavailable: boolean }> {
-  const { url, apikey } = authConfig();
-  const res = await fetch(`${url}/auth/v1/token?grant_type=${grant}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", apikey },
-    body: JSON.stringify(body),
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    return res.status >= 500
-      ? { ok: false, message: "Login is unavailable right now. Try again shortly.", unavailable: true }
-      : { ok: false, message: grant === "password" ? BAD_CREDENTIALS_MESSAGE : "Sign in again.", unavailable: false };
-  }
-  const data = (await res.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    user?: { id?: string };
-  };
-  if (!data.access_token || !data.user?.id) return { ok: false, message: "Sign in again.", unavailable: false };
-  const profile = await loadProfile(data.user.id);
-  if (!profile) return { ok: false, message: "This account is not active in the tracker.", unavailable: false };
-  return {
-    ok: true,
-    value: {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token ?? null,
-      expiresIn: data.expires_in ?? 3600,
-      profile,
-    },
-  };
+type TokenResult =
+  | { ok: true; value: TokenSignIn }
+  | { ok: false; message: string; reason: "refused" | "limited" | "unavailable" };
+
+async function issueTokens(profile: Session): Promise<TokenSignIn> {
+  const access = await createSession(profile.userId, "EXT_ACCESS");
+  const refresh = await createSession(profile.userId, "EXT_REFRESH");
+  return { accessToken: access.token, refreshToken: refresh.token, expiresIn: access.expiresIn, profile };
 }
 
 /** Like signIn, but hands the tokens back instead of setting a cookie. For the Chrome extension. */
-export async function signInForToken(staffIdInput: string, password: string) {
-  const staffId = normalizeStaffId(staffIdInput);
-  if (!staffId || !password) return { ok: false as const, message: BAD_CREDENTIALS_MESSAGE, unavailable: false };
-  let email: string;
+export async function signInForToken(staffIdInput: string, password: string): Promise<TokenResult> {
+  const result = await authenticate(staffIdInput, password);
+  if (!result.ok) return result;
   try {
-    email = staffIdToEmail(staffId);
-  } catch {
-    return { ok: false as const, message: BAD_CREDENTIALS_MESSAGE, unavailable: false };
+    return { ok: true, value: await issueTokens(result.profile) };
+  } catch (err) {
+    logUnreachable("extension sign-in: could not save the session", err);
+    return { ok: false, message: UNAVAILABLE_MESSAGE, reason: "unavailable" };
   }
-  return tokenGrant("password", { email, password });
 }
 
-/** Trades a refresh token for a new access token, so a shift is not cut off every hour. */
-export async function refreshForToken(refreshToken: string) {
-  if (!refreshToken) return { ok: false as const, message: "Sign in again.", unavailable: false };
-  return tokenGrant("refresh_token", { refresh_token: refreshToken });
+/** Trades a refresh token for a new pair, so a shift is not cut off every hour. */
+export async function refreshForToken(refreshToken: string): Promise<TokenResult> {
+  const signInAgain: TokenResult = { ok: false, message: "Sign in again.", reason: "refused" };
+  if (!refreshToken) return signInAgain;
+  try {
+    const userId = await rotateRefreshToken(refreshToken);
+    if (!userId) return signInAgain;
+    const profile = await loadProfile(userId);
+    if (!profile) return { ok: false, message: CREDENTIAL_MESSAGES.inactive, reason: "refused" };
+    return { ok: true, value: await issueTokens(profile) };
+  } catch (err) {
+    logUnreachable("extension refresh failed", err);
+    return { ok: false, message: UNAVAILABLE_MESSAGE, reason: "unavailable" };
+  }
 }
 
 /** For pages and layouts: the session, or a redirect to the login page. */

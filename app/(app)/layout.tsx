@@ -41,7 +41,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           {/* Like the staff portal: the page's breadcrumb and title on the left of one card, status and account on the right. */}
           <div className="px-4 pt-4 pb-1 md:px-6">
             <header className="flex flex-wrap items-center gap-4 rounded-xl border border-line bg-surface px-4 py-3">
-              <PageHeader />
+              {/* PageHeader reads the URL (usePathname), so it sits in its own Suspense boundary, like PageExport below. */}
+              <Suspense fallback={null}>
+                <PageHeader />
+              </Suspense>
               <div className="flex-1" />
               <Suspense fallback={null}>
                 <TopBar />
@@ -71,7 +74,7 @@ async function SessionGate({ children }: { children: React.ReactNode }) {
   try {
     session = await requireSession();
   } catch (e) {
-    // Offline or Supabase unreachable: show a notice instead of throwing, so no error screen appears.
+    // Offline or the database unreachable: show a notice instead of throwing, so no error screen appears.
     if (e instanceof ServiceUnavailableError) return <OfflineNotice />;
     throw e;
   }

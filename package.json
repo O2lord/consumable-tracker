@@ -14,12 +14,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "supabase": "supabase",
-    "db:start": "supabase start",
-    "db:stop": "supabase stop",
-    "db:reset": "supabase db reset",
-    "db:push": "supabase db push",
-    "db:new": "supabase migration new",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:seed": "node scripts/seed.mjs",
     "bootstrap-admin": "node --env-file=.env.local --experimental-strip-types scripts/bootstrap-admin.ts",
     "print-test-labels": "node --env-file=.env.local --experimental-strip-types scripts/print-test-labels.ts",
     "encrypt-existing": "node --env-file=.env.local --experimental-strip-types scripts/encrypt-existing-patient-fields.ts"
@@ -46,7 +42,6 @@
     "eslint": "^9",
     "eslint-config-next": "16.4.0",
     "prettier": "^3.5.0",
-    "supabase": "^2.0.0",
     "tailwindcss": "^4",
     "typescript": "^5",
     "vitest": "^3.0.0"

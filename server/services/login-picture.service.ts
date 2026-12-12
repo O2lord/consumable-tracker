@@ -4,15 +4,16 @@ import { desc, eq, sql as dsql } from "drizzle-orm";
 import { db } from "../db/client";
 import { appMeta, loginPictures } from "../db/schema";
 import { NotFoundError, ValidationError } from "../domain/errors";
-import { deleteStorageObject, publicStorageUrl, uploadStorageObject } from "../auth/supabase-admin";
+import { deleteObject, putObject } from "../storage/s3";
 
-// The pictures in the green panel of the sign-in page. The files are in the public Storage bucket
-// "login-pictures"; consumables.login_pictures lists them with an on/off switch each. The caller of the
+// The pictures in the green panel of the sign-in page. The files are in object storage (server/storage/s3.ts), served
+// by app/api/login-picture; consumables.login_pictures lists them with an on/off switch each. The caller of the
 // admin functions checks the manage_login_pictures permission. listActiveLoginPictureUrls() and
 // getLoginPictureSeconds() are public: they run before anyone is signed in.
 
-const BUCKET = "login-pictures";
-export const MAX_PICTURE_BYTES = 5 * 1024 * 1024; // the bucket enforces the same limit
+export const MAX_PICTURE_BYTES = 5 * 1024 * 1024;
+
+const pictureUrl = (storagePath: string) => `/api/login-picture/${encodeURIComponent(storagePath)}`;
 
 const TYPES: Record<string, { ext: string; matches: (b: Uint8Array) => boolean }> = {
   "image/jpeg": { ext: "jpg", matches: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
@@ -33,7 +34,7 @@ export interface LoginPictureRow {
   fileName: string;
   active: boolean;
   createdAt: Date;
-  url: string | null;
+  url: string;
 }
 
 export async function listLoginPictures(): Promise<LoginPictureRow[]> {
@@ -43,7 +44,7 @@ export async function listLoginPictures(): Promise<LoginPictureRow[]> {
     fileName: r.fileName,
     active: r.active,
     createdAt: r.createdAt,
-    url: publicStorageUrl(BUCKET, r.storagePath),
+    url: pictureUrl(r.storagePath),
   }));
 }
 
@@ -59,7 +60,7 @@ export async function listActiveLoginPictureUrls(): Promise<string[]> {
       .from(loginPictures)
       .where(eq(loginPictures.active, true))
       .orderBy(dsql`random()`);
-    return rows.map((r) => publicStorageUrl(BUCKET, r.storagePath)).filter((u): u is string => !!u);
+    return rows.map((r) => pictureUrl(r.storagePath));
   } catch {
     return [];
   }
@@ -105,13 +106,13 @@ export async function addLoginPicture(file: File): Promise<void> {
   }
 
   const storagePath = `${randomUUID()}.${type.ext}`;
-  await uploadStorageObject({ bucket: BUCKET, objectPath: storagePath, body: bytes, contentType: file.type });
+  await putObject(storagePath, new Uint8Array(bytes), file.type);
   try {
     await db()
       .insert(loginPictures)
       .values({ storagePath, fileName: file.name.trim().slice(0, 200) || `picture.${type.ext}`, active: true });
   } catch (err) {
-    await deleteStorageObject(BUCKET, storagePath); // do not leave an orphan file behind
+    await deleteObject(storagePath); // do not leave an orphan file behind
     throw err;
   }
 }
@@ -124,5 +125,5 @@ export async function setLoginPictureActive(id: string, active: boolean): Promis
 export async function removeLoginPicture(id: string): Promise<void> {
   const [row] = await db().delete(loginPictures).where(eq(loginPictures.id, id)).returning({ storagePath: loginPictures.storagePath });
   if (!row) throw new NotFoundError("Picture");
-  await deleteStorageObject(BUCKET, row.storagePath);
+  await deleteObject(row.storagePath);
 }

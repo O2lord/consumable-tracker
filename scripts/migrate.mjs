@@ -6,7 +6,7 @@ import postgres from "postgres";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is not set.");
-const dir = process.env.MIGRATIONS_DIR ?? "supabase/migrations";
+const dir = process.env.MIGRATIONS_DIR ?? "db/migrations";
 
 const sql = postgres(url, { max: 1, onnotice: () => {} });
 try {

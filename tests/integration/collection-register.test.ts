@@ -23,7 +23,7 @@ import { dayLetter } from "../../lib/day-code";
 // writes a row in the same transaction, copying the patient from the bottle's issue row.
 //
 // Like the other integration tests: talks to the dev database but ALWAYS rolls back, so the day counter is left as it
-// was. Needs supabase/migrations/20261123000100_registers.sql applied. Skipped when DATABASE_URL is not set.
+// was. Needs db/migrations/20261123000100_registers.sql applied. Skipped when DATABASE_URL is not set.
 const hasDb = Boolean(process.env.DATABASE_URL);
 
 class Rollback extends Error {}
@@ -47,7 +47,6 @@ async function fixture(tx: Tx) {
   const tag = randomUUID().slice(0, 8);
   const [store] = await tx.insert(locations).values({ code: `STORE-${tag}`, name: "Test Store", type: "STORE" }).returning();
   const userId = randomUUID();
-  await tx.execute(sql`insert into auth.users (id, email) values (${userId}, ${`sup-${tag}@test.local`})`);
   await tx.insert(users).values({ id: userId, staffId: `sup-${tag}`, name: "Test Supervisor", role: "SUPERVISOR", homeLocationId: store.id });
   const actor: Actor = { userId, role: "SUPERVISOR", homeLocationId: store.id };
   const [bottle] = await tx

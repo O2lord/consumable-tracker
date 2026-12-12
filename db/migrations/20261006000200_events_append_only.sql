@@ -1,6 +1,5 @@
 -- The events table is an append-only ledger: corrections are new events, never edits.
--- Two layers: a trigger that rejects UPDATE/DELETE/TRUNCATE for everyone (including the owner),
--- and revoked privileges for service_role.
+-- A trigger rejects UPDATE/DELETE/TRUNCATE for everyone, including the table owner.
 
 create function consumables.events_reject_mutation() returns trigger
 language plpgsql as $$
@@ -17,5 +16,3 @@ create trigger events_no_update_delete
 create trigger events_no_truncate
   before truncate on consumables.events
   for each statement execute function consumables.events_reject_mutation();
-
-revoke update, delete, truncate on consumables.events from service_role;

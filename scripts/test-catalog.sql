@@ -1,5 +1,5 @@
 -- Test catalog: codes, portal names and required containers.
--- Run in the Supabase SQL editor (or psql). Safe to run more than once:
+-- Run with psql (or `npm run db:seed`). Safe to run more than once:
 --   * a new code is added with its name and container;
 --   * a code that already exists keeps its name and only gets its container corrected.
 -- A NULL container means "any container will do" (swabs, urine and stool pots, slides).

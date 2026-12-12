@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 
-/** Shown instead of a page when the server cannot reach Supabase. Retries when the browser is back online. */
+/** Shown instead of a page when the server cannot reach the database. Retries when the browser is back online. */
 export function OfflineNotice({ onRetry }: { onRetry?: () => void }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();

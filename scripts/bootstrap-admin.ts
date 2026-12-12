@@ -2,19 +2,21 @@
 // (locations, item types, staff, roles) is entered through the admin screens once this admin can log in.
 //
 // Run:  npm run bootstrap-admin
-// Needs SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY and DATABASE_URL in .env.local.
-// Refuses to run if an ADMIN already exists, so it cannot be used to add accounts later.
+// Needs DATABASE_URL, from the shell or .env.local (a value set in the shell wins).
+// Refuses to run if an ADMIN who can sign in already exists, so it cannot be used to add accounts later. An ADMIN
+// with no password (made before the tracker kept its own passwords) can be given one by entering their staff ID.
 
 import postgres from "postgres";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { normalizeStaffId, staffIdToEmail } from "../lib/staff-id.ts";
+import { hashPassword } from "../server/auth/password.ts";
+import { normalizeStaffId, staffIdKey } from "../lib/staff-id.ts";
 
 const MIN_PASSWORD_LENGTH = 8;
 
 function requireEnv(name: string): string {
   const value = process.env[name];
-  if (!value) throw new Error(`${name} is missing. Fill it in .env.local first.`);
+  if (!value) throw new Error(`${name} is missing. Set it in the shell or in .env.local first.`);
   return value;
 }
 
@@ -58,81 +60,16 @@ async function askHidden(question: string): Promise<string> {
   });
 }
 
-/**
- * Fails early, with a clear message, when SUPABASE_SERVICE_ROLE_KEY is not an admin key.
- * Supabase answers 403 "User not allowed" when the anon/publishable key is used for admin calls.
- */
-function checkServiceKey(key: string): void {
-  if (key.startsWith("sb_publishable_")) {
-    throw new Error(
-      "SUPABASE_SERVICE_ROLE_KEY holds a publishable key. Use the secret key (sb_secret_...) or the legacy service_role key from the Supabase dashboard (Project Settings > API Keys).",
-    );
-  }
-  const parts = key.split(".");
-  if (parts.length === 3) {
-    try {
-      const { role } = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as { role?: string };
-      if (role && role !== "service_role") {
-        throw new Error(
-          `SUPABASE_SERVICE_ROLE_KEY is a "${role}" key. Use the service_role key from the Supabase dashboard (Project Settings > API Keys).`,
-        );
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith("SUPABASE_SERVICE_ROLE_KEY")) throw err;
-    }
-  }
-}
-
-/** New-style secret keys (sb_secret_...) are not JWTs and go in the apikey header only. */
-function adminHeaders(key: string): Record<string, string> {
-  return key.startsWith("sb_secret_")
-    ? { apikey: key }
-    : { apikey: key, Authorization: `Bearer ${key}` };
-}
-
-async function createAuthUser(
-  supabaseUrl: string,
-  serviceKey: string,
-  email: string,
-  password: string,
-  staffId: string,
-): Promise<string> {
-  const res = await fetch(`${supabaseUrl.replace(/\/$/, "")}/auth/v1/admin/users`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...adminHeaders(serviceKey),
-    },
-    body: JSON.stringify({
-      email,
-      password,
-      email_confirm: true,
-      user_metadata: { staff_id: staffId },
-    }),
-  });
-  const body = (await res.json().catch(() => ({}))) as { id?: string; msg?: string; message?: string };
-  if (!res.ok || !body.id) {
-    throw new Error(`Supabase Auth refused the account (${res.status}): ${body.msg ?? body.message ?? "unknown error"}`);
-  }
-  return body.id;
-}
-
-async function deleteAuthUser(supabaseUrl: string, serviceKey: string, id: string): Promise<void> {
-  await fetch(`${supabaseUrl.replace(/\/$/, "")}/auth/v1/admin/users/${id}`, {
-    method: "DELETE",
-    headers: adminHeaders(serviceKey),
-  });
-}
-
 async function main() {
-  const supabaseUrl = requireEnv("SUPABASE_URL");
-  const serviceKey = requireEnv("SUPABASE_SERVICE_ROLE_KEY");
-  checkServiceKey(serviceKey);
-  const sql = postgres(requireEnv("DATABASE_URL"), { max: 1 });
+  const url = requireEnv("DATABASE_URL");
+  // Say where this is about to write: .env.local may still point at the old hosted database.
+  console.log(`Database: ${new URL(url).host}`);
+  const sql = postgres(url, { max: 1 });
 
   try {
     const [{ count }] = await sql<{ count: number }[]>`
-      select count(*)::int as count from consumables.users where role = 'ADMIN'
+      select count(*)::int as count from consumables.users
+      where role = 'ADMIN' and active and password_hash is not null
     `;
     if (count > 0) {
       console.error("An ADMIN account already exists. Create further users in the admin screens.");
@@ -141,9 +78,16 @@ async function main() {
     }
 
     const staffId = normalizeStaffId(await ask("Staff ID: "));
-    if (!staffId) throw new Error("Staff ID is required.");
-    const email = staffIdToEmail(staffId);
-    const name = await ask("Full name: ");
+    const key = staffIdKey(staffId);
+    if (!key) throw new Error("Staff ID is required.");
+    const [existing] = await sql<{ id: string; role: string; name: string }[]>`
+      select id, role, name from consumables.users
+      where btrim(regexp_replace(lower(staff_id), '[^a-z0-9]+', '.', 'g'), '.') = ${key}
+    `;
+    if (existing && existing.role !== "ADMIN") {
+      throw new Error("That staff ID belongs to an account that is not an ADMIN. Use a different staff ID.");
+    }
+    const name = existing ? existing.name : await ask("Full name: ");
     if (!name) throw new Error("Name is required.");
 
     const password = await askHidden(`Password (min ${MIN_PASSWORD_LENGTH} characters): `);
@@ -151,20 +95,18 @@ async function main() {
       throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
     }
     if (password !== (await askHidden("Confirm password: "))) throw new Error("Passwords do not match.");
+    const passwordHash = await hashPassword(password);
 
-    const authId = await createAuthUser(supabaseUrl, serviceKey, email, password, staffId);
-    try {
+    if (existing) {
+      await sql`update consumables.users set password_hash = ${passwordHash}, active = true where id = ${existing.id}`;
+      console.log(`Set the password for ADMIN ${staffId} (${name}). Log in with this staff ID and password.`);
+    } else {
       await sql`
-        insert into consumables.users (id, staff_id, name, role)
-        values (${authId}, ${staffId}, ${name}, 'ADMIN')
+        insert into consumables.users (staff_id, name, role, password_hash)
+        values (${staffId}, ${name}, 'ADMIN', ${passwordHash})
       `;
-    } catch (err) {
-      // Do not leave an Auth user behind without a tracker profile.
-      await deleteAuthUser(supabaseUrl, serviceKey, authId);
-      throw err;
+      console.log(`Created ADMIN ${staffId} (${name}). Log in with this staff ID and password.`);
     }
-
-    console.log(`Created ADMIN ${staffId} (${name}). Log in with this staff ID and password.`);
   } finally {
     await sql.end();
   }

@@ -15,7 +15,8 @@ export async function POST(request: Request) {
 
   const result = await signInForToken(parsed.data.staffId, parsed.data.password);
   if (!result.ok) {
-    return NextResponse.json({ error: result.message }, { status: result.unavailable ? 503 : 401 });
+    const status = { refused: 401, limited: 429, unavailable: 503 }[result.reason];
+    return NextResponse.json({ error: result.message }, { status });
   }
   const { accessToken, refreshToken, expiresIn, profile } = result.value;
   return NextResponse.json({ accessToken, refreshToken, expiresIn, user: await describeSession(profile) });

@@ -40,7 +40,6 @@ async function fixture(tx: Tx) {
   const tag = randomUUID().slice(0, 8);
   const [store] = await tx.insert(locations).values({ code: `STORE-${tag}`, name: "Test Store", type: "STORE" }).returning();
   const userId = randomUUID();
-  await tx.execute(sql`insert into auth.users (id, email) values (${userId}, ${`sup-${tag}@test.local`})`);
   await tx.insert(users).values({ id: userId, staffId: `sup-${tag}`, name: "Test Supervisor", role: "SUPERVISOR", homeLocationId: store.id });
   const actor: Actor = { userId, role: "SUPERVISOR", homeLocationId: store.id };
   const [bottle] = await tx

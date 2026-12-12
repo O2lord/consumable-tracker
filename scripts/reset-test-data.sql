@@ -25,8 +25,8 @@
 -- The script turns the truncate guard off for this one transaction and turns it back on before it ends.
 -- REAL data must never be cleared this way: a correction there is a new event.
 --
--- How to run: Supabase dashboard > SQL editor (or psql as the postgres role). Take a backup first
--- (Project Settings > Database > Backups) if there is any chance something here is still wanted.
+-- How to run: psql against the database. Take a backup first
+-- (pg_dump) if there is any chance something here is still wanted.
 --
 -- Safety: it does nothing until you change 'no' to 'yes' on the line below. If any step fails, the whole
 -- thing rolls back and nothing is changed (including the trigger).

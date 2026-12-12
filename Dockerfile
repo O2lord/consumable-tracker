@@ -26,6 +26,16 @@ ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 COPY --from=builder --chown=node:node /app/.next/standalone ./
 COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 COPY --from=builder --chown=node:node /app/public ./public
+# Migrations and the one-off scripts run inside this image (see dokploy-migration.md, Phase 5).
+# The app bundles `postgres` into its own build, so the standalone scripts need their own copy (it has no dependencies).
+COPY --from=deps --chown=node:node /app/node_modules/postgres ./node_modules/postgres
+COPY --from=builder --chown=node:node /app/db ./db
+COPY --from=builder --chown=node:node /app/scripts ./scripts
+# bootstrap-admin.ts imports these two files; both depend on Node built-ins only.
+COPY --from=builder --chown=node:node /app/server/auth/password.ts ./server/auth/password.ts
+COPY --from=builder --chown=node:node /app/lib/staff-id.ts ./lib/staff-id.ts
 USER node
 EXPOSE 3000
-CMD ["node", "server.js"]
+# Apply any new migrations first (a lock stops two instances doing it at once), then start the app.
+# If a migration fails the container stops, so a broken schema never serves traffic.
+CMD ["sh", "-c", "node scripts/migrate.mjs && node server.js"]

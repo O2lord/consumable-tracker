@@ -37,9 +37,9 @@ A system for tracking **all hospital consumables** (starting with sample bottles
 |---|---|---|
 | App framework | Next.js (App Router) + TypeScript | UI and API in one codebase; installable as a PWA |
 | Database | PostgreSQL | Strong constraints, triggers (to keep the ledger append-only), views for reports |
-| ORM / migrations | Drizzle ORM + postgres.js; Supabase CLI SQL migrations | Migrations in `supabase/migrations/` are the source of truth; `schema.ts` mirrors them |
+| ORM / migrations | Drizzle ORM + postgres.js; plain SQL migrations | Migrations in `db/migrations/` (applied by `scripts/migrate.mjs`) are the source of truth; `schema.ts` mirrors them |
 | Validation | Zod | Shared between client and server |
-| Auth | Supabase Auth (see `build.md`, Supabase decisions) | Staff log in with their EMR staff ID, mapped to a synthetic email, so accounts merge cleanly later |
+| Auth | Own auth: scrypt password hashes and a `sessions` table in Postgres (see `dokploy-migration.md`) | Staff log in with their EMR staff ID, mapped to a synthetic email, so accounts merge cleanly later |
 | Barcodes | `bwip-js` | Code 128 for serials; QR/Data Matrix optional |
 | Label printing | ZPL over network/USB to a Zebra-class printer; PDF fallback | |
 | Offline | Service worker + IndexedDB queue | Scans queue locally and sync when online |
@@ -87,7 +87,7 @@ All tables use `id` (UUID) primary keys and `created_at`/`updated_at` unless not
 
 | Table | Purpose | Key columns |
 |---|---|---|
-| `users` | Staff accounts | `staff_id` (unique), `name`, `role`, `home_location_id`, `active` (keyed to `auth.users.id`; Supabase Auth holds passwords) |
+| `users` | Staff accounts | `staff_id` (unique), `name`, `role`, `home_location_id`, `active` (holds `password_hash`; sessions are in the `sessions` table) |
 | `locations` | Main store, labs, wards, theatres, any holder of stock | `code`, `name`, `type` (`STORE`/`LAB`/`WARD`/`THEATRE`/`OTHER`), `external_system` (`LAB_DESTINATION`/`WARD`/null), `external_id` (the EMR record this maps to), `allow_unused_reuse` (bool, default true), `service_role` (`STORE`/`COLLECTION_POINT`/`BENCH`/`BLOOD_BANK`/null; what the place does for stock, null means unrestricted), `active` |
 | `item_types` | Kinds of consumable | `code`, `name`, `category` (one of `SAMPLE_CONTAINER`, `REAGENT`, `LAB_SUPPLY`, enforced by a check constraint; it only decides which fields the item type form shows and how the item types page groups items, and no report, transfer rule or stock logic reads it), `tracking_mode` (`SERIAL`/`QUANTITY`), `container_type` (sample containers only, null for the other two categories, e.g. EDTA, plain, fluoride, formalin), `unit_of_measure`, `reorder_level`, `allowed_service_roles` (`text[]`, null means it may go anywhere), `pack_size` (integer, default 1; information only, the ledger never converts), `pack_size_confirmed` (bool, false until the lab corrects the placeholder), `cold_storage` (bool, default false; display only: shows a "Keep cold" tag on the item types, stock, transfer and receive screens, blocks nothing) |
 | `batches` | A delivery of one item type | `item_type_id`, `lot_no`, `expiry_date`, `supplier`, `quantity`, `source` (`MANUAL`), `received_by` |
@@ -140,9 +140,9 @@ consumables-tracker/
 ├── package.json                       Dependencies and scripts
 ├── tsconfig.json                      TypeScript config
 ├── next.config.ts                     Next.js config, PWA headers
-├── .env.example                       SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, DATABASE_URL, SESSION_SECRET, PRINTER_HOST, OUTSTANDING_HOURS, ...
+├── .env.example                       DATABASE_URL, S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY, SESSION_SECRET, PRINTER_HOST, OUTSTANDING_HOURS, ...
 │
-├── supabase/migrations/               SQL migrations (hand-written, applied with the Supabase CLI)
+├── db/migrations/                     SQL migrations (hand-written, applied with scripts/migrate.mjs)
 │   ├── ..._consumables_schema.sql     The consumables schema
 │   ├── ..._init.sql                   Core tables
 │   ├── ..._events_append_only.sql     Trigger blocking UPDATE/DELETE/TRUNCATE on events
@@ -162,7 +162,7 @@ consumables-tracker/
 │   └── sidepanel.js                   Panel logic: sign-in, sync, issue, return, look up
 │
 ├── scripts/
-│   ├── bootstrap-admin.ts             Create the very first ADMIN account (Supabase Auth user + users row); the only seeded record
+│   ├── bootstrap-admin.ts             Create the very first ADMIN account (users row with a password hash); the only seeded record
 │   ├── import-investigations.ts       CLI: load the EMR's nightly investigations CSV into investigation_imports
 │   └── print-test-labels.ts           Generate a sheet of sample labels for scanner/printer testing
 │
@@ -664,7 +664,7 @@ Monday `M`, Tuesday `T`, Wednesday `W`, Thursday `TH`, Friday `F`, Saturday `S`,
 This is the one risk that cannot be fixed after the fact, so it is written down here.
 
 **What the code does today** (`server/security/field-crypto.ts`):
-- There is **one** data key, `FIELD_ENCRYPTION_KEY` (32 random bytes, base64), held in the app's environment (Netlify, marked secret) and never in the database. It is the same key that protects the stored MRNs, and now also every register name and phone.
+- There is **one** data key, `FIELD_ENCRYPTION_KEY` (32 random bytes, base64), held in the app's environment (Dokploy, marked secret) and never in the database. It is the same key that protects the stored MRNs, and now also every register name and phone.
 - **There is no key versioning.** The `enc:v1:` prefix on a stored value names the *format*, not the key. A stored value does not say which key encrypted it, and the code can hold only one key at a time. There is no key rotation and no script to re-encrypt with a new key.
 - A wrong or changed key does not give blank names: decryption throws "could not be decrypted. Check FIELD_ENCRYPTION_KEY." Because the register pages, export and print decrypt every row in the range, they would fail outright, not show a partial list.
 - The column's context string is bound into every value (authenticated data). **Renaming an `ENC_CONTEXT` entry makes every existing value in that column unreadable**, the same as losing the key. Never rename one.
@@ -675,7 +675,7 @@ This is the one risk that cannot be fixed after the fact, so it is written down 
 - Treat the key as permanent. Do not "rotate" it by editing the environment variable.
 
 **Before go-live (a checklist for the hospital, not for the code):**
-1. Store a copy of `FIELD_ENCRYPTION_KEY` in at least two places that are separate from the database and from Netlify (for example the hospital IT team's password vault, and a sealed copy held by a named senior person). Do the same for `FIELD_INDEX_KEY`.
+1. Store a copy of `FIELD_ENCRYPTION_KEY` in at least two places that are separate from the database and from the host (for example the hospital IT team's password vault, and a sealed copy held by a named senior person). Do the same for `FIELD_INDEX_KEY`.
 2. Write down who holds each copy and who may use it.
 3. Prove the backup: decrypt one real register row with the copy of the key (a local run with the key in `.env.local` is enough) and check the name reads correctly. A backup that has never been tested is not a backup.
 4. Keep the key with each database backup's restore instructions, so a restore into a new project can be read.

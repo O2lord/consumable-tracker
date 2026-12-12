@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Tx } from "../../server/audit/events";
 import { db, sql as pg } from "../../server/db/client";
@@ -30,7 +30,6 @@ async function inRollback(fn: (tx: Tx) => Promise<void>) {
 
 async function makeUser(tx: Tx, tag: string, role: Actor["role"], homeLocationId: string | null): Promise<Actor> {
   const userId = randomUUID();
-  await tx.execute(sql`insert into auth.users (id, email) values (${userId}, ${`${role}-${tag}@test.local`})`);
   await tx.insert(users).values({ id: userId, staffId: `${role.slice(0, 3)}-${tag}`, name: `Test ${role}`, role, homeLocationId });
   return { userId, role, homeLocationId };
 }
