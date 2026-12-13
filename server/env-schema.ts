@@ -20,7 +20,10 @@ const schema = z.object({
   // A USB label printer's local queue name; labels go to it as TSPL. Takes priority over PRINTER_HOST when set.
   PRINTER_QUEUE: z.string().optional(),
   // The staff portal's address, used for "View result" links to an investigation (<this>/lab-tests/<id>).
-  PORTAL_BASE_URL: z.string().url().default("https://uath-staff-staging.betacare.com.ng"),
+  // "Label=address" pairs, comma separated. Each becomes a "View result" link.
+  PORTAL_LINKS: z
+    .string()
+    .default("Live=https://uath-staff.betacare.com.ng,LAN=http://10.10.10.5:8081,Staging=https://uath-staff-staging.betacare.com.ng"),
   // Outgoing email (first passwords, password reset links), sent through Resend (https://resend.com).
   // Leave RESEND_API_KEY unset to send nothing: the admin is then shown a new account's password on screen, and
   // "Forgot password" mails nothing. MAIL_FROM must be an address on a domain verified in Resend,

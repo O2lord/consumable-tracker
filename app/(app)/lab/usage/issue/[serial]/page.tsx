@@ -61,7 +61,13 @@ export default async function IssuedBottlePage({
   // Only a return after the current issue counts; an earlier return belongs to an earlier issue.
   const returned = lastReturn && first && lastReturn.returnedAt >= first.issuedAt ? lastReturn : null;
   const href = (id: TabId) => `/lab/usage/issue/${encodeURIComponent(unit.serial)}?tab=${id}`;
-  const portalBase = env().PORTAL_BASE_URL.replace(/\/$/, "");
+  const portalLinks = env()
+    .PORTAL_LINKS.split(",")
+    .map((entry) => {
+      const at = entry.indexOf("=");
+      return { label: entry.slice(0, at).trim(), base: entry.slice(at + 1).trim().replace(/\/$/, "") };
+    })
+    .filter((p) => p.label && /^https?:\/\//.test(p.base));
 
   return (
     <div className="flex flex-col gap-6">
@@ -221,9 +227,14 @@ export default async function IssuedBottlePage({
                     <td className={tdClass}>{updated ? updated.toLocaleString("en-GB") : "Not read from the portal yet"}</td>
                     <td className={tdClass}>
                       {l.portalId ? (
-                        <a href={`${portalBase}/lab-tests/${encodeURIComponent(l.portalId)}`} target="_blank" rel="noreferrer" className="underline">
-                          View result
-                        </a>
+                        <span className="whitespace-nowrap">
+                          View result:
+                          {portalLinks.map((p) => (
+                            <a key={p.label} href={`${p.base}/lab-tests/${encodeURIComponent(l.portalId!)}`} target="_blank" rel="noreferrer" className="ml-2 underline">
+                              {p.label}
+                            </a>
+                          ))}
+                        </span>
                       ) : (
                         <span className="text-zinc-500">Open it once in the portal</span>
                       )}

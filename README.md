@@ -91,7 +91,7 @@ See `.env.example` for the full, commented list. All are server-only; none may b
 | `SESSION_SECRET` | Session and cookie signing |
 | `FIELD_ENCRYPTION_KEY`, `FIELD_INDEX_KEY` | Encryption of MRNs and of register names and phone numbers. Two different keys, each the base64 of 32 random bytes. **Required in production** |
 | `PRINTER_HOST` | ZPL label printer. Empty means the PDF fallback |
-| `PORTAL_BASE_URL` | The staff portal's address, for "View result" links |
+| `PORTAL_LINKS` | Staff portal addresses as `Label=url` pairs, comma separated, for "View result" links |
 | `OUTSTANDING_HOURS` | Hours before an issued bottle counts as outstanding (default 24) |
 | `REFERENCE_PROVIDER` | `csv` (default) or `manual`: where investigation lookups come from |
 

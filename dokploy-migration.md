@@ -1,6 +1,6 @@
 # Dokploy migration: Consumables Barcode Tracker
 
-Last updated: 2026-12-12
+Last updated: 2026-12-12 (Phase 5 deployed, domain pending)
 
 ## How to use this file (agents read first)
 
@@ -16,6 +16,16 @@ Last updated: 2026-12-12
 - The supervisor (Claude chat) writes no code: it briefs agents and reviews each phase before the next starts.
 - Never run migrations or tests against the hosted Supabase database. Set `DATABASE_URL` to the local one explicitly; `.env.local` may still point to Supabase.
 
+## If hosting moves to the hospital server (not decided)
+
+- Ask first: OS, CPU, RAM, free disk; what already uses ports 80, 443, 3000 (the portal is at 10.10.10.5:8081);
+  outbound internet; who manages hospital DNS; Cloudflare access; UPS; who maintains it.
+- Keep the same hostname `uath-tracker.betacare.com.ng`: split DNS to the LAN IP, certificate via DNS-01,
+  Cloudflare tunnel from the hospital server for remote access.
+- One database only. Move with `pg_dump`/restore and a bucket mirror; carry over `SESSION_SECRET`,
+  `FIELD_ENCRYPTION_KEY`, `FIELD_INDEX_KEY`. Back up off the server.
+- Check `PRINTER_HOST` is reachable from the server.
+
 ## Goal (betacare lead dev)
 
 Remove Supabase completely and leave Netlify. Everything else keeps working.
@@ -24,7 +34,10 @@ Supabase Auth -> custom auth. Supabase DB -> plain Postgres. Supabase Storage ->
 ## Context
 
 - Testing only; nothing in production. No data migration needed (recreate test users).
-- Dokploy: https://dokploy.betacare.com.ng (v0.29.13, empty on 2026-12-12).
+- Dokploy: https://dokploy.betacare.com.ng (v0.29.13). Project `uath-tracker`, environment `production` (created 2026-12-12).
+- The Dokploy server is inside the hospital (LAN). HTTPS for remote staff comes from Cloudflare Tunnel (cloudflared), not from
+  Let's Encrypt. Target domain: `uath-tracker.betacare.com.ng`. The session cookie is `secure` in production, so sign-in needs HTTPS
+  (or localhost); camera scanning and Web Serial also need a secure context.
 - MinIO: use MinIO as asked. Official images are archived/unpullable, so the compose file uses the
   community fork (same S3 API and `MINIO_*` variables), image set by `MINIO_IMAGE`.
   **Lead dev confirmed 2026-12-12: use the fork, image `pgsty/minio:RELEASE.2026-06-18T00-00-00Z` (the one he runs).**
@@ -87,10 +100,15 @@ No RLS policies exist (RLS is only enabled), so no access rule is lost.
 - [x] Remove Supabase package, `supabase/`, env vars; update CI, README, env example (`npm uninstall supabase` run by the user; tsc exit 0; `npm run build` passes, 82 pages; CI needs no Supabase change)
 
 ### Phase 5: Dokploy
-- [ ] Postgres, MinIO, app (Dockerfile, port 3000); database and console not public
-- [ ] Env vars, including the existing field-encryption secrets (see `server/security/field-crypto.ts`)
-- [ ] Migrate on deploy, seed, HTTPS domain, off-server backups and a restore test
-- [ ] Extension host and permissions
+- [x] Postgres, MinIO, app (Dockerfile, port 3000); database and console not public (deployed 2026-12-12: `tracker-db` Postgres 17, `tracker-minio` fork image, `tracker-app` from GitHub branch `migrate/dokploy`; no domain or public port on db/minio)
+- [x] Env vars, including the existing field-encryption secrets (set on `tracker-app` 2026-12-12; new field keys chosen, kept in the password manager; names listed in the Progress log)
+- [x] Migrate on deploy (all migrations applied on the fresh Dokploy DB, health check 200 from inside the container); first admin created with `bootstrap-admin.ts`
+- [ ] Seed (optional, not run on Dokploy)
+- [ ] HTTPS domain: Dokploy Domains entry (HTTPS off, port 3000) and Cloudflare tunnel hostname `uath-tracker.betacare.com.ng` (needs the Cloudflare account owner)
+- [ ] Sign-in tested over HTTPS on the new domain
+- [ ] Off-server backups (Postgres, MinIO volume) and a restore test; back up the field keys in two places
+- [x] Extension host and permissions (`extension/sidepanel.js`, `manifest.json`) (edited 2026-12-12; not tried in Chrome)
+- [ ] Remove the temporary `8082` port mapping on `tracker-app` after testing
 
 ### Phase 6: Verify
 - [ ] Checks pass; full dispatch to return flow, labels, exports, offline sync, extension
@@ -177,3 +195,27 @@ No RLS policies exist (RLS is only enabled), so no access rule is lost.
   First try failed: `Cannot find package 'postgres'` (the app bundles it, so the standalone output has no copy). Fixed by copying
   `node_modules/postgres` from the deps stage into the runner. To retest.
   `docker-compose.yml` (app only, `env_file: .env.local`) is unchanged and unused on Dokploy.
+- 2026-12-12 (Phase 5, Dockerfile verified): user rebuilt the image and ran `node scripts/migrate.mjs` in it: "Migrations are up to date."
+  The Dockerfile fix (copy `node_modules/postgres`) works. Committed and pushed as `9077449` on `migrate/dokploy`.
+- 2026-12-12 (Phase 5, deployed on Dokploy): project `uath-tracker/production` with three services.
+  `tracker-db`: `postgres:17`, db and user `tracker`, no external port. `tracker-minio`: image `pgsty/minio:RELEASE.2026-06-18T00-00-00Z`,
+  Run Command `minio`, args `server /data --console-address :9001`, volume at `/data`, no domain or port. `tracker-app`: GitHub App
+  provider (new app `Dokploy-2026-12-12-y57o5i`, installed on `consumable-tracker` only; `Dokploy-Medlira` left alone), branch
+  `migrate/dokploy`, Dockerfile build, port 3000. Services reach each other by their internal Dokploy names.
+  Env var names set on `tracker-app` (values are not recorded here): `DATABASE_URL`, `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`,
+  `SESSION_SECRET`, `FIELD_ENCRYPTION_KEY`, `FIELD_INDEX_KEY`, `APP_BASE_URL`, `PORTAL_LINKS`, `PRINTER_HOST`, `OUTSTANDING_HOURS`,
+  `REFERENCE_PROVIDER`. `APP_BASE_URL` was missing from the original plan: in production it is required for email links.
+  First deploy looped on `password authentication failed for user "tracker"` (stale password in `DATABASE_URL`); fixed by using Dokploy's
+  Internal Connection URL. After that: all migrations applied through `20261212000100_own_auth.sql`, Next.js ready on 3000,
+  `/api/health` returned 200 `{ok:true, database:"reachable"}` from inside the container (`schemaVersion "0"` is just the seeded marker).
+  First admin (staff ID 9004) created from the Dokploy terminal: `cd /app && node --experimental-strip-types scripts/bootstrap-admin.ts`
+  (must run from `/app`; the module-type warning is harmless).
+  A temporary port mapping 8082 -> 3000 was added for LAN testing (plain HTTP cannot sign in because of the secure cookie).
+  Blocked: the Cloudflare tunnel hostname `uath-tracker.betacare.com.ng` -> Dokploy server port 80 needs the Cloudflare account owner
+  (the user has no access). A request message was drafted for them.
+  Next: add the Dokploy Domains entry (HTTPS off, container port 3000); once the tunnel exists, test sign-in over HTTPS; set up off-server
+  backups and a restore test (ask the lead dev for the destination); back up the field keys and secrets in two places; point the extension
+  at the new domain; remove the 8082 mapping; then Phase 6.
+- 2026-12-12 (extension, uncommitted): `TRACKER_HOSTS` now `uath-tracker.betacare.com.ng`; content scripts exclude that host;
+  version 0.3.0. Login and refresh responses match what `sidepanel.js` reads (by reading code). Next: reload in Chrome,
+  set the address in Settings, sign in, test once the tunnel is live.
