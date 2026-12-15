@@ -53,8 +53,10 @@ export function CollectionRegisterPanel({ rows, worksheetName, dayLabel, truncat
   const [refreshing, startRefresh] = useTransition();
 
   // Read the remembered choice after the page loads (storage can be empty or blocked).
+  // Done in an effect on purpose: the server render and first client render must match, so storage is read after mount.
   useEffect(() => {
     try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       if (window.localStorage.getItem(STORAGE_KEY) === "1") setCollapsed(true);
     } catch {
       /* no storage: stay open */

@@ -32,8 +32,8 @@
 
 (() => {
   "use strict";
-  if (window.__consumablesTrackerHook) return;
-  window.__consumablesTrackerHook = true;
+  if (window.__uathTrackerHook) return;
+  window.__uathTrackerHook = true;
 
   const API_RE = /\/api\//i; // only the portal's API calls are looked at
   const PARSE_RE = /lab-test|investigation/i; // only these responses are read; others are just counted

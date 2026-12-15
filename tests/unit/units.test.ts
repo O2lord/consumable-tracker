@@ -163,13 +163,19 @@ describe("scaleQuantity", () => {
     expect(scaleQuantity(-2, toMl)).toBe(-2000);
   });
 
-  it("refuses a part of the new unit, and a result the ledger cannot hold", () => {
-    expect(scaleQuantity(1500, toLitre)).toBeNull();
-    expect(scaleQuantity(3_000_000, toMl)).toBeNull();
+  it("keeps a part of the new unit, to the ledger's 6 decimals", () => {
+    expect(scaleQuantity(1500, toLitre)).toBe(1.5);
+    expect(scaleQuantity(2500, toLitre)).toBe(2.5);
   });
 
-  it("rounds a division up for targets and thresholds", () => {
-    expect(scaleQuantityUp(1500, toLitre)).toBe(2);
+  it("refuses a part finer than 6 decimals, and a result the ledger cannot hold", () => {
+    expect(scaleQuantity(0.0015, toLitre)).toBeNull();
+    expect(scaleQuantity(2_000_000_000, toMl)).toBeNull();
+  });
+
+  it("rounds a division up to 6 decimals for targets and thresholds", () => {
+    expect(scaleQuantityUp(1500, toLitre)).toBe(1.5);
+    expect(scaleQuantityUp(0.0015, toLitre)).toBe(0.000002);
     expect(scaleQuantityUp(3, toMl)).toBe(3000);
   });
 });

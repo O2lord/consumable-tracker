@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
+// One ID per build. Kept in process.env so that every build worker sees the same value.
+process.env.APP_BUILD_ID ??= Date.now().toString(36);
+
 const nextConfig: NextConfig = {
+  env: { NEXT_PUBLIC_APP_BUILD_ID: process.env.APP_BUILD_ID },
   /* config options here */
   experimental: {
     agentFeedback: true,

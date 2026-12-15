@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { PRINTER_KEY, SCANNER_KEY, isSavedUsb, saveUsb } from "@/lib/usb-saved";
 
 // Printing straight to a USB label printer (such as the Xprinter XP-365B) from the browser, over WebUSB.
@@ -60,11 +60,12 @@ export function detectUsbMode(): boolean {
   return isMobileDevice() && usbApi() !== null;
 }
 
+const subscribeNever = () => () => {};
+
 /** False on the server and on the first render, then true on a phone or tablet that can print over USB. */
 export function useUsbMode(): boolean {
-  const [usb, setUsb] = useState(false);
-  useEffect(() => setUsb(detectUsbMode()), []);
-  return usb;
+  // Nothing changes while the page is open, so there is nothing to subscribe to; the server snapshot is false.
+  return useSyncExternalStore(subscribeNever, detectUsbMode, () => false);
 }
 
 /** Finds the interface that has a bulk OUT endpoint: that is where a label printer takes its commands. */
@@ -191,6 +192,8 @@ export function usePrinterConnection() {
     if (!usbMode) return;
     const usb = usbApi();
     if (!usb) return;
+    // Read the current state once, then follow plug and unplug events.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     void refresh();
     usb.addEventListener("connect", refresh);
     usb.addEventListener("disconnect", refresh);

@@ -74,7 +74,8 @@ describe("permissions", () => {
   });
 
   it("limits administration to the admin, except target stock which the supervisor also manages", () => {
-    const manage = PERMISSIONS.filter((p) => p.startsWith("manage_"));
+    // manage_handoffs is lab work, not administration: the distributor and the supervisor hold it (see its own test below).
+    const manage = PERMISSIONS.filter((p) => p.startsWith("manage_") && p !== "manage_handoffs");
     expect(manage.length).toBeGreaterThan(0);
     // architecture.md: manage_par_levels is given to SUPERVISOR and ADMIN.
     const supervisorAlso: readonly string[] = ["manage_par_levels"];
@@ -84,6 +85,11 @@ describe("permissions", () => {
         expect(can(role, p)).toBe(role === "SUPERVISOR" && supervisorAlso.includes(p));
       }
     }
+  });
+
+  it("gives the lab hand-offs to the distributor, the supervisor and the admin only", () => {
+    for (const role of ["DISTRIBUTOR", "SUPERVISOR", "ADMIN"] as const) expect(can(role, "manage_handoffs")).toBe(true);
+    for (const role of ["STORE_KEEPER", "AUDITOR"] as const) expect(can(role, "manage_handoffs")).toBe(false);
   });
 
   it("lets only the distributor create requests and only the store keeper review them", () => {
@@ -145,23 +151,33 @@ describe("permissions", () => {
 describe("editable roles", () => {
   afterEach(() => resetRoleRegistry());
 
-  it("lists every permission on the Roles screen exactly once", () => {
+  it("lists every permission on the Roles screen, once, except the ones two pages deliberately share", () => {
+    // check_labels is shown in both the Store and the Lab Label check cards (the same page, opened from either section).
+    const sharedByTwoCards = ["check_labels"];
+    const expected = [...PERMISSIONS, ...sharedByTwoCards].sort();
     const shown = PERMISSION_GROUPS.flatMap((g) => g.items.map((i) => i.permission));
-    expect([...shown].sort()).toEqual([...PERMISSIONS].sort());
+    expect([...shown].sort()).toEqual(expected);
     // The cards the picker draws hold the same permissions, plus each module's section tick.
     const inCards = PERMISSION_MODULES.flatMap((m) => m.cards.flatMap((c) => c.items.map((i) => i.permission)));
     const sections = PERMISSION_MODULES.flatMap((m) => (m.section ? [m.section] : []));
-    expect([...inCards, ...sections].sort()).toEqual([...PERMISSIONS].sort());
+    expect([...inCards, ...sections].sort()).toEqual(expected);
+    // Nothing else is listed twice, and everything is listed at least once.
+    const counts = new Map<string, number>();
+    for (const p of inCards) counts.set(p, (counts.get(p) ?? 0) + 1);
+    for (const [p, n] of counts) expect(n).toBe(sharedByTwoCards.includes(p) ? 2 : 1);
   });
 
   it("only makes a permission select ones that exist, in the same module", () => {
-    const where = new Map<string, string>();
-    for (const m of PERMISSION_MODULES) for (const c of m.cards) for (const i of c.items) where.set(i.permission, m.title);
+    // A permission can sit in more than one module (check_labels is in Store and Lab), so keep every module it appears in.
+    const where = new Map<string, Set<string>>();
+    for (const m of PERMISSION_MODULES) {
+      for (const c of m.cards) for (const i of c.items) where.set(i.permission, (where.get(i.permission) ?? new Set()).add(m.title));
+    }
     for (const m of PERMISSION_MODULES) {
       for (const c of m.cards) {
         for (const i of c.items) {
           for (const also of i.also ?? []) {
-            expect(where.get(also)).toBe(m.title);
+            expect(where.get(also)?.has(m.title)).toBe(true);
             expect(also).not.toBe(i.permission);
           }
         }
@@ -178,18 +194,18 @@ describe("editable roles", () => {
 
   it("starts each Outlet and Lab card with the page's own menu tick", () => {
     for (const title of ["Outlet", "Lab"]) {
-      const module = PERMISSION_MODULES.find((m) => m.title === title);
-      expect(module?.cards.length).toBeGreaterThan(0);
-      for (const card of module?.cards ?? []) expect(card.items[0]?.permission.startsWith("page_")).toBe(true);
+      const mod = PERMISSION_MODULES.find((m) => m.title === title);
+      expect(mod?.cards.length).toBeGreaterThan(0);
+      for (const card of mod?.cards ?? []) expect(card.items[0]?.permission.startsWith("page_")).toBe(true);
     }
   });
 
   it("gives every Reports and Admin page its own card that starts with its menu tick", () => {
     for (const title of ["Reports", "Admin"]) {
-      const module = PERMISSION_MODULES.find((m) => m.title === title);
-      expect(module?.section).toBe(title === "Reports" ? "section_reports" : "section_admin");
+      const mod = PERMISSION_MODULES.find((m) => m.title === title);
+      expect(mod?.section).toBe(title === "Reports" ? "section_reports" : "section_admin");
       // The Reports module opens with a card for the data permissions every report page shares.
-      const pages = (module?.cards ?? []).filter((c) => c.title !== "All reports");
+      const pages = (mod?.cards ?? []).filter((c) => c.title !== "All reports");
       expect(pages.length).toBeGreaterThan(0);
       for (const card of pages) expect(card.items[0]?.permission.startsWith("page_")).toBe(true);
     }

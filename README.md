@@ -1,4 +1,4 @@
-# Consumables Barcode Tracker
+# UATH Tracker
 
 A hospital system that tracks **every consumable**, from sample bottles to gloves and reagents, from the main store to the point of use, and on to the investigation, admission or procedure it was used for. Nothing disappears silently: every unit or quantity is dispatched, received, issued, returned, voided or flagged missing, and every step is written to an append-only ledger.
 

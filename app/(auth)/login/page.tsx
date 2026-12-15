@@ -8,7 +8,7 @@ import { getLoginPictureSeconds, listActiveLoginPictureUrls } from "@/server/ser
 import { HeroSlideshow } from "./HeroSlideshow";
 import { LoginForm } from "./LoginForm";
 
-// The tab title comes from the root layout ("UATH Consumables Tracker"), so this page sets none of its own.
+// The tab title comes from the root layout ("UATH Tracker"), so this page sets none of its own.
 
 // Split layout like the UATH staff portal sign-in: a green hero panel on the left (hidden on small
 // screens) and the sign-in card on the right. The hero cycles through the pictures switched on under
@@ -40,7 +40,7 @@ export default function LoginPage() {
 
       <section className="flex items-center justify-center bg-page p-6">
         <div className="w-full max-w-[440px] rounded-2xl border border-line bg-surface p-8 shadow-sm sm:p-10">
-          <h1 className="text-[28px] font-medium tracking-tight text-ink">UATH Consumables Tracker</h1>
+          <h1 className="text-[28px] font-medium tracking-tight text-ink">UATH Tracker</h1>
           <p className="mb-8 mt-2 text-base text-muted">Enter your Staff ID and password to continue.</p>
           <Suspense fallback={null}>
             <SignedInRedirect />

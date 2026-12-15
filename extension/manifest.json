@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "UATH Consumables Tracker",
+  "name": "UATH Tracker",
   "version": "0.3.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApfuJv55BDTuzR9XstLU2CACB+iDvJuhoitsF3/U3sqAnZfFN3zE9VG7jx0YarKD0B8qR59228cxeA7D5X5V0+Ie0Vn3+972nNJwsWbe6EBUrn6xFi4r95oOF++LwtXsiNu8l5C7pl/r9gxF9Tfiy164wKj3+zozGRJRTwPfscGGp0bQTv6rJVZ5y9Vfgn+VHZCoERrnprf50v/sQhHastsYq9lEu8h5+wDfYUwgx7By9R9ClOjnSVeZCCkfF3a54xGTAsltpbx/y1sSWapB+xp8zqfR9Xs/XGGtA7ZpPAC5Mueql/6TAy/81pBg1sE+tf5Icm/WfBV/SEMZ8ikpLYwIDAQAB",
   "description": "Issue and return sample bottles from the investigation open on the staff portal, without switching tabs.",
   "action": { 
-    "default_title": "UATH Consumables Tracker",
+    "default_title": "UATH Tracker",
     "default_icon": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",

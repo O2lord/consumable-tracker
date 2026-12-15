@@ -19,7 +19,7 @@ system print window, as in `docs/label-printing-setup.md`. Nothing is installed 
 
 ## Barcode scanner
 
-How to get the barcode scanner working with the Consumables Tracker extension (side panel) and the tracker web app.
+How to get the barcode scanner working with the UATH Tracker extension (side panel) and the tracker web app.
 
 The scanner is a LICON LP1010. It has two USB modes, and which one to use depends on the computer:
 
@@ -60,7 +60,7 @@ That is all. In keyboard mode the extension already picks up scans:
 
 ### 2. Connect it in the extension (once)
 
-1. In `chrome://extensions`, make sure the Consumables Tracker extension is loaded and up to date (refresh icon on its card).
+1. In `chrome://extensions`, make sure the UATH Tracker extension is loaded and up to date (refresh icon on its card).
 2. Make sure no tracker page that has a scan box is holding the scanner. Moving that tab to another page (for example the Dashboard) is enough; you do not need to close it.
 3. Open the side panel and click **Connect scanner**.
 4. A new tab opens. Click **Choose scanner**, pick **DECODER-CDC** (it appears as `cu.usbmodem...`) and click **Connect**. The list shows only the scanner (it is filtered by the scanner's USB IDs). The tab closes itself.

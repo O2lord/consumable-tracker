@@ -27,7 +27,7 @@ const schema = z.object({
   // Outgoing email (first passwords, password reset links), sent through Resend (https://resend.com).
   // Leave RESEND_API_KEY unset to send nothing: the admin is then shown a new account's password on screen, and
   // "Forgot password" mails nothing. MAIL_FROM must be an address on a domain verified in Resend,
-  // for example "UATH Consumables Tracker <no-reply@your-domain>".
+  // for example "UATH Tracker <no-reply@your-domain>".
   RESEND_API_KEY: z.string().optional(),
   MAIL_FROM: z.string().optional(),
   // This app's public address (no trailing slash), used for links in emails (sign-in, password reset). REQUIRED in

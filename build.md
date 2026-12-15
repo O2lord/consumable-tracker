@@ -1,4 +1,4 @@
-# Consumables Barcode Tracker — Build Plan
+# UATH Tracker — Build Plan
 
 Companion to `architecture.md`. That document says **what** the system is; this one says **what to build, in what order**, and tracks progress.
 

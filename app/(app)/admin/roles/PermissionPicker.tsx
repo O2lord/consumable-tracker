@@ -23,9 +23,9 @@ interface Where {
 }
 
 const WHERE = new Map<Permission, Where>();
-for (const module of PERMISSION_MODULES) {
-  for (const card of module.cards) {
-    for (const item of card.items) WHERE.set(item.permission, { item, module, cardTitle: card.title });
+for (const permissionModule of PERMISSION_MODULES) {
+  for (const card of permissionModule.cards) {
+    for (const item of card.items) WHERE.set(item.permission, { item, module: permissionModule, cardTitle: card.title });
   }
 }
 

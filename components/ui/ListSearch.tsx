@@ -26,9 +26,11 @@ export function ListSearch({
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Follow the URL when it changes from outside (back button, a link that clears the search).
-  useEffect(() => {
+  const [seenCurrent, setSeenCurrent] = useState(current);
+  if (current !== seenCurrent) {
+    setSeenCurrent(current);
     setValue(current);
-  }, [current]);
+  }
 
   useEffect(() => () => {
     if (timer.current) clearTimeout(timer.current);

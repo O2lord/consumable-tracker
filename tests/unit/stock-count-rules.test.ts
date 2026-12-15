@@ -191,9 +191,14 @@ describe("submitCountSchema", () => {
     expect(submitCountSchema.safeParse({ lines: [] }).success).toBe(false);
   });
 
-  it("rejects negative and fractional counts", () => {
+  it("rejects a negative count", () => {
     expect(submitCountSchema.safeParse({ lines: [{ batchId: ID_A, counted: -1 }] }).success).toBe(false);
-    expect(submitCountSchema.safeParse({ lines: [{ batchId: ID_A, counted: 1.5 }] }).success).toBe(false);
+    expect(submitCountSchema.safeParse({ lines: [{ batchId: ID_A, countedPieces: -1 }] }).success).toBe(false);
+  });
+
+  it("lets sealed counts be a part (the service checks the unit), but loose pieces stay whole", () => {
+    expect(submitCountSchema.safeParse({ lines: [{ batchId: ID_A, counted: 1.5 }] }).success).toBe(true);
+    expect(submitCountSchema.safeParse({ lines: [{ batchId: ID_A, countedPieces: 1.5 }] }).success).toBe(false);
   });
 
   it("rejects the same batch twice", () => {

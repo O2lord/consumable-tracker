@@ -1,4 +1,4 @@
-# Dokploy migration: Consumables Barcode Tracker
+# Dokploy migration: UATH Tracker
 
 Last updated: 2026-12-12 (Phase 5 deployed, domain pending)
 
@@ -115,6 +115,9 @@ No RLS policies exist (RLS is only enabled), so no access rule is lost.
 - [ ] Date boundaries in Africa/Lagos (server is UTC); lead dev sign-off
 
 ## Progress log
+
+> 2026-12-14: Domain live over HTTPS (proxied Cloudflare A record to 2.24.139.79, Dokploy domain port 3000 with Let's Encrypt; no
+> tunnel). Login page loads; sign-in not yet tested. Confirm with lead where the server is (notes above say hospital LAN).
 
 - 2026-12-12: Audit done. Added this file, compose file and migration runner. No existing file changed.
   Next: commit, then Phase 1 SQL edits.

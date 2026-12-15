@@ -1,4 +1,4 @@
-# Consumables Barcode Tracker — Architecture
+# UATH Tracker — Architecture
 
 A system for tracking **all hospital consumables** (starting with sample bottles and specimen containers) from the main store to the point of use, and on to the investigation, admission, or procedure they were used for, with full accountability at every step. It layers on top of the EMR's Lab module instead of replacing it.
 

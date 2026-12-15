@@ -2,7 +2,7 @@ import type { Mail } from "./mailer";
 
 // Pure (no server-only import) so it can be unit-tested.
 
-const APP_NAME = "UATH Consumables Tracker";
+const APP_NAME = "UATH Tracker";
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");

@@ -2,6 +2,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import Link from "next/link";
+import { unstable_isUnrecognizedActionError } from "next/navigation";
 import { OfflineNotice } from "@/components/offline/OfflineNotice";
 import { buttonClass, linkButtonClass } from "@/components/ui/styles";
 
@@ -45,6 +46,17 @@ export default function AppError({ error, reset }: { error: Error & { digest?: s
     if (!unreachable) console.error("[page error]", error);
   }, [error, unreachable]);
 
+  const outdated: boolean = unstable_isUnrecognizedActionError(error);
+  if (outdated) {
+    return (
+      <div role="alert" className="mx-auto mt-16 flex max-w-xl flex-col items-start gap-4 p-6">
+        <h1 className="text-lg font-semibold">A new version is available</h1>
+        <button type="button" onClick={() => window.location.reload()} className={buttonClass}>
+          Reload
+        </button>
+      </div>
+    );
+  }
   if (unreachable) return <OfflineNotice onRetry={reset} />;
 
   const development = process.env.NODE_ENV !== "production";

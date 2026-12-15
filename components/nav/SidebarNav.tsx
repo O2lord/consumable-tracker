@@ -130,13 +130,13 @@ export function SidebarBrand({ compact = false }: { compact?: boolean }) {
   return (
     <Link
       href="/dashboard"
-      title="UATH Consumables Tracker"
+      title="UATH Tracker"
       className={`flex items-center gap-3 rounded-2xl bg-brand px-3 py-3 text-brand-ink ${compact ? "md:justify-center md:px-0" : ""}`}
     >
       <Image src="/logo/UATH-Logo.png" alt="University of Abuja Teaching Hospital" width={40} height={40} className="h-10 w-10 shrink-0 object-contain" priority />
       <span className={`flex flex-col leading-tight ${compact ? "md:hidden" : ""}`}>
         <span className="text-base font-medium">UATH</span>
-        <span className="text-sm font-normal opacity-90">Consumables Tracker</span>
+        <span className="text-sm font-normal opacity-90">Tracker</span>
       </span>
     </Link>
   );
@@ -172,6 +172,8 @@ export function SidebarNav({ groups, activeGroup }: { groups: SidebarGroup[]; ac
   useEffect(() => {
     const current = groups.find((g) => g.items.some((item) => isActive(item.href, item.match, g.title)));
     if (!current) return;
+    // Reacting to the route changing, which is outside React's state.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setCollapsed((prev) => {
       if (!prev.has(current.title)) return prev;
       const next = new Set(prev);
@@ -305,6 +307,8 @@ export function SidebarFrame({ sidebar, children }: { sidebar: React.ReactNode; 
 
   useEffect(() => {
     try {
+      // Read after mount so the server render and the first client render match.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       if (localStorage.getItem(SIDEBAR_KEY) === "1") setCollapsed(true);
     } catch {
       // Storage can be blocked; the sidebar just starts open.

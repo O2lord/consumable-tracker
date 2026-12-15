@@ -256,8 +256,8 @@ export function ItemTypeFields({ row, labs }: { row?: ItemTypeFormRow; labs: rea
 
       {row && unitPlan?.kind === "RESCALE" && oneOldInNew !== null ? (
         <p role="status" className={`${warnCalloutClass} sm:col-span-2`}>
-          Saving converts this item's stock from {row.unitOfMeasure} to {unit}: 1 {row.unitOfMeasure} becomes {formatQuantity(oneOldInNew)}{" "}
-          {unit}. The stock on the shelf, each batch's received quantity, the reorder level, par levels and per-test quantities
+          Saving converts this item&apos;s stock from {row.unitOfMeasure} to {unit}: 1 {row.unitOfMeasure} becomes {formatQuantity(oneOldInNew)}{" "}
+          {unit}. The stock on the shelf, each batch&apos;s received quantity, the reorder level, par levels and per-test quantities
           are converted. The shelf is adjusted with a recorded stock adjustment, and older records stay in {row.unitOfMeasure}.
           It is refused while a transfer, request or count of this item is open, or when a quantity would need more than
           6 decimals in {unit}.

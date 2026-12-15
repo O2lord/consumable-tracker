@@ -11,13 +11,15 @@ export function OfflineNotice({ onRetry }: { onRetry?: () => void }) {
 
   // Keep the latest callbacks in a ref so the online listener never goes stale.
   const retryRef = useRef<() => void>(() => {});
-  retryRef.current = () => {
-    setTried(true);
-    startTransition(() => {
-      router.refresh();
-      onRetry?.();
-    });
-  };
+  useEffect(() => {
+    retryRef.current = () => {
+      setTried(true);
+      startTransition(() => {
+        router.refresh();
+        onRetry?.();
+      });
+    };
+  });
 
   useEffect(() => {
     const onOnline = () => retryRef.current();
